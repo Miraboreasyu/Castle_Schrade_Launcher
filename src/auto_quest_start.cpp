@@ -1,11 +1,12 @@
-// Castle Schrade Launcher: native startup, saved gathering settings and quest entry.
-// Version-specific in-memory patches; no IN-Q bridge or loadout customization.
+// Castle Schrade Launcher: native startup, saved gathering settings, quest entry, and Arena equip flow.
+// Version-specific in-memory patches; no IN-Q bridge.
 #include <windows.h>
 #include <d3d12.h>
 #include <intrin.h>
 #include <malloc.h>
 #include <share.h>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "arena_equip.h"
 #include "hook.h"
 
 namespace {
@@ -74,6 +76,8 @@ struct Config {
     int quest_id = 66845;
     bool dx11_fast = true;
     bool dx12_fast = true;
+    arena::ArenaConfig arena;
+    bool use_arena_flow = false;
 };
 Config g_cfg;
 uintptr_t g_exeBase = 0;
@@ -185,6 +189,53 @@ int IniGet(const std::string& path, const char* section, const char* key, int de
     return def;
 }
 
+std::string IniGetStr(const std::string& path, const char* section, const char* key, const char* def) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return def ? def : "";
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::string data;
+    if (n > 0) {
+        data.resize(static_cast<size_t>(n));
+        fread(&data[0], 1, static_cast<size_t>(n), f);
+    }
+    fclose(f);
+    size_t pos = 0;
+    if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF) {
+        pos = 3;
+    }
+    bool in_section = false;
+    const std::string want_section = std::string("[") + section + "]";
+    while (pos < data.size()) {
+        size_t e = data.find('\n', pos);
+        if (e == std::string::npos) e = data.size();
+        std::string line = Trim(data.substr(pos, e - pos));
+        pos = e + 1;
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line[0] == '[') {
+            in_section = (line == want_section);
+            continue;
+        }
+        if (!in_section) continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (Trim(line.substr(0, eq)) != key) continue;
+        return Trim(line.substr(eq + 1));
+    }
+    return def ? def : "";
+}
+
+arena::SelectMode ParseArenaMode(const std::string& raw) {
+    std::string s = raw;
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "always" || s == "1" || s == "true" || s == "on") return arena::SelectMode::Always;
+    if (s == "never" || s == "0" || s == "false" || s == "off") return arena::SelectMode::Never;
+    return arena::SelectMode::Auto;
+}
+
 Config LoadConfig() {
     Config c;
     const std::string ini = DllDir() + "\\auto_quest_start.ini";
@@ -199,6 +250,9 @@ Config LoadConfig() {
     c.quest_id = IniGet(ini, "auto_quest_start", "quest_id", 66845);
     c.dx11_fast = IniGet(ini, "auto_quest_start", "dx11_fast", 1) != 0;
     c.dx12_fast = IniGet(ini, "auto_quest_start", "dx12_fast", 1) != 0;
+    c.arena.mode = ParseArenaMode(IniGetStr(ini, "auto_quest_start", "arena_equip_select", "auto"));
+    c.arena.equip_file = IniGetStr(ini, "auto_quest_start", "arena_equip_file", "");
+    c.arena.dump_sets = IniGet(ini, "auto_quest_start", "arena_dump_sets", 0) != 0;
     if (c.save_slot < 0 || c.save_slot > 2) {
         LogLine("config: invalid save_slot=%d; using slot 0", c.save_slot);
         c.save_slot = 0;
@@ -207,10 +261,15 @@ Config LoadConfig() {
         LogLine("config: invalid quest_id=%d; using 66845", c.quest_id);
         c.quest_id = 66845;
     }
-    LogLine("config: enabled=1 title_screen_only=%u title_only_hub=%u rehook_on_return=%u save_slot=%d quest_id=%d dx11_fast=%u dx12_fast=%u",
+    // Precedence: title_screen_only > title_only_hub > automatic quest (including Arena flow).
+    c.use_arena_flow = !c.title_screen_only && !c.title_only_hub &&
+                       arena::ShouldUseArenaFlow(static_cast<uint32_t>(c.quest_id), c.arena);
+    LogLine("config: enabled=1 title_screen_only=%u title_only_hub=%u rehook_on_return=%u save_slot=%d quest_id=%d dx11_fast=%u dx12_fast=%u arena_flow=%u arena_mode=%d arena_dump=%u arena_file='%s'",
             c.title_screen_only ? 1u : 0u, c.title_only_hub ? 1u : 0u,
             c.rehook_on_return ? 1u : 0u, c.save_slot, c.quest_id,
-            c.dx11_fast ? 1u : 0u, c.dx12_fast ? 1u : 0u);
+            c.dx11_fast ? 1u : 0u, c.dx12_fast ? 1u : 0u,
+            c.use_arena_flow ? 1u : 0u, static_cast<int>(c.arena.mode),
+            c.arena.dump_sets ? 1u : 0u, c.arena.equip_file.c_str());
     return c;
 }
 
@@ -242,7 +301,7 @@ bool Wr32(uintptr_t a, uint32_t v) {
 }
 
 void ApplySavedHubDestination() {
-    if (!g_cfg.title_only_hub) return;
+    if (!g_cfg.title_only_hub && !g_cfg.use_arena_flow) return;
     const uintptr_t user = P(g_exeBase + kPSave);
     const uintptr_t area = P(g_exeBase + kPArea);
     if (!user || !area) return;
@@ -699,7 +758,11 @@ void OnTitleStage(hook::Ctx* c) {
     }
     if (st == 0x11) {
         g_titleContinued = true;
-        LogLine("title-fp: native %s-entry state reached", g_cfg.title_only_hub ? "hub" : "quest");
+        if (g_cfg.use_arena_flow) {
+            arena::NotifyTitleTransitioningToHub();
+        }
+        LogLine("title-fp: native %s-entry state reached",
+                g_cfg.title_only_hub ? "hub" : (g_cfg.use_arena_flow ? "arena-hub" : "quest"));
         if (!g_postEntryHooksInstalled[3]) FlushStartupProfile();
     }
     return;
@@ -728,9 +791,10 @@ bool PatchAll(const Config& cfg, HMODULE exe) {
     // OnTitleStage performs this initialization with preservation of DLC flags.
     if (!PatchBytes(exe, kDlcInitCall, kDlcInitExpected, kDlcInitPatched,
                     sizeof(kDlcInitPatched))) return false;
-    // Hub mode uses the same accelerated save/session startup but retains the
-    // native progression/hub dispatch instead of redirecting it to a quest.
-    if (cfg.title_only_hub) return true;
+    // Hub mode and Arena equip-select mode use the exact same accelerated
+    // save/session/prefetch startup but enter the Hub natively instead of
+    // redirecting directly to a quest.
+    if (cfg.title_only_hub || cfg.use_arena_flow) return true;
     if (!PatchBytes(exe, kOnePhaseJump, kOnePhaseExpected, kOnePhasePatched,
                     sizeof(kOnePhasePatched))) return false;
     unsigned char id[4];
@@ -749,7 +813,7 @@ void ApplyReturnTitlePolicy() {
     const unsigned char* original[] = {kDlcInitExpected,kOnePhaseExpected,kQuestIdExpected,kQuestIdExpected};
     const unsigned char* applied[] = {kDlcInitPatched,kOnePhasePatched,id,id};
     const size_t lengths[] = {5,2,4,4};
-    const bool redirectQuest = g_cfg.rehook_on_return && !g_cfg.title_only_hub;
+    const bool redirectQuest = g_cfg.rehook_on_return && !g_cfg.title_only_hub && !g_cfg.use_arena_flow;
     const unsigned count = redirectQuest ? 1u : 4u;
     for (unsigned i=0;i<count;++i) {
         const uintptr_t site=g_exeBase+rvas[i];
@@ -821,7 +885,7 @@ bool InstallHookOnce(HMODULE exe) {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     const uintptr_t end = base + nt->OptionalHeader.SizeOfImage;
 
-    if (!hook::InitArena(base, end, 0x2000)) {
+    if (!hook::InitArena(base, end, 0x4000)) {
         LogLine("hook: could not allocate an executable arena near the module");
         return false;
     }
@@ -923,6 +987,12 @@ bool InstallHookOnce(HMODULE exe) {
     InstallDx11FastHooks();
     InstallDx12FastHooks();
     InstallPostEntryProfileHooks();
+    if (g_cfg.use_arena_flow) {
+        arena::Init(base, DllDir(), static_cast<uint32_t>(g_cfg.quest_id), g_cfg.arena, &LogLine);
+        if (!arena::InstallHooks(base)) {
+            return false;
+        }
+    }
     return g_logoExecuteHookInstalled && g_logoHookInstalled && g_titleHookInstalled;
 }
 

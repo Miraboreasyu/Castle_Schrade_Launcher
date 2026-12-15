@@ -11,6 +11,6 @@ if errorlevel 1 (
   call "!VSROOT!\VC\Auxiliary\Build\vcvars64.bat"
   if errorlevel 1 exit /b 1
 )
-cl /nologo /LD /O2 /EHsc /W4 /std:c++17 /utf-8 src\auto_quest_start.cpp src\hook.cpp /Fe:auto_quest_start.dll
+cl /nologo /LD /O2 /EHsc /W4 /std:c++17 /utf-8 src\auto_quest_start.cpp src\arena_equip.cpp src\hook.cpp user32.lib /Fe:auto_quest_start.dll
 if errorlevel 1 exit /b 1
 exit /b 0

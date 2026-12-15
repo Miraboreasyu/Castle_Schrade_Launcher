@@ -18,7 +18,8 @@ def main():
         batch.write_text(
             setup
             + f'cl /nologo /EHsc /W4 /std:c++17 /utf-8 "{ROOT / "tests/mode_tests.cpp"}" '
-              f'"{ROOT / "src/hook.cpp"}" /Fe:mode_tests.exe\n'
+              f'"{ROOT / "src/arena_equip.cpp"}" '
+              f'"{ROOT / "src/hook.cpp"}" user32.lib /Fe:mode_tests.exe\n'
             + 'if errorlevel 1 exit /b 1\nmode_tests.exe\nexit /b %errorlevel%\n',
             encoding='utf-8',
         )

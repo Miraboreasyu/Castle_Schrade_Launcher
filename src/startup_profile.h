@@ -212,7 +212,7 @@ void OnStageInitialize(hook::Ctx*) {
     g_stageInitQuestId = (quest && Readable(quest + 0x4C, 4)) ? Rd32(quest + 0x4C) : 0;
     LogLine("stage-init: stageId=0x%X isVillage=%u questId=%u mode=%s",
             g_stageInitAreaId, static_cast<unsigned>(g_stageInitIsVillage), g_stageInitQuestId,
-            g_cfg.title_only_hub ? "hub" : "quest");
+            g_cfg.title_only_hub ? "hub" : (g_cfg.use_arena_flow ? "arena-hub" : "quest"));
     FlushStartupProfile();
     if (!g_stageWatcherStarted) {
         g_stageWatcherStarted = true;

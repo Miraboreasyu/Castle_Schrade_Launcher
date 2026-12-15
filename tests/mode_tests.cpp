@@ -722,6 +722,25 @@ int main(){
   WriteIni(ini);cfg=LoadConfig();assert(cfg.title_screen_only==(only!=0)&&cfg.rehook_on_return==(rehook!=0)&&cfg.dx11_fast==(d11!=0)&&cfg.dx12_fast==(d12!=0));
  }
  WriteIni("[auto_quest_start]\nenabled=0\ntitle_screen_only=1\n");assert(!LoadConfig().enabled);
+ // Arena mode precedence: title_only_hub=1 and title_screen_only=1 MUST suppress Arena flow
+ // even for Arena quest IDs, arena_equip_select=always, or non-empty arena_equip_file.
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=1\nquest_id=3001\narena_equip_select=always\narena_equip_file=custom.ini\n");
+ cfg = LoadConfig();
+ assert(cfg.title_only_hub && !cfg.use_arena_flow && cfg.arena.mode == arena::SelectMode::Always && cfg.arena.equip_file == "custom.ini");
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=1\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=always\narena_equip_file=custom.ini\n");
+ cfg = LoadConfig();
+ assert(cfg.title_screen_only && !cfg.use_arena_flow);
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=auto\n");
+ cfg = LoadConfig();
+ assert(!cfg.title_screen_only && !cfg.title_only_hub && cfg.use_arena_flow);
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=never\narena_equip_file=custom.ini\n");
+ cfg = LoadConfig();
+ assert(!cfg.use_arena_flow);
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=66845\narena_equip_select=auto\narena_equip_file=custom.ini\n");
+ cfg = LoadConfig();
+ assert(cfg.use_arena_flow);
+ puts("PASS: Arena mode precedence (title_screen_only > title_only_hub > Arena/Quest flow).");
+
  auto image=(unsigned char*)VirtualAlloc(nullptr,0x51C5000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);assert(image);g_exeBase=(uintptr_t)image;
  unsigned char title[0x400]{},logo[0x200]{};std::vector<unsigned char> user(0x22000),saves(kSaveSlotSize*3);
  auto t=(uintptr_t)title,u=(uintptr_t)user.data();WP(g_exeBase+kPSave,u);WP(u+0xA8,(uintptr_t)saves.data());saves[0x38]=1;
@@ -737,6 +756,13 @@ int main(){
  FullReset(false);g_titleContinued=true;*(unsigned char*)(g_exeBase+kOnePhaseJump)=0xCC;
  unsigned char before[0x1A0];memcpy(before,(void*)(g_exeBase+0x25FD80),sizeof(before));
  ApplyReturnTitlePolicy();assert(!g_returnTitlePolicyApplied&&!memcmp(before,(void*)(g_exeBase+0x25FD80),sizeof(before)));
+ // Arena quest mode patches ONLY kDlcInitCall (never kOnePhaseJump / kQuestId1/2)
+ // and restores kDlcInitCall cleanly on return to title.
+ NativeSites();g_cfg={};g_cfg.quest_id=3001;g_cfg.use_arena_flow=true;g_cfg.rehook_on_return=true;
+ g_titleContinued=false;g_startupLogoDone=true;g_returnTitlePolicyApplied=false;g_returnTitleRestoreWarning=false;
+ assert(PatchAll(g_cfg,(HMODULE)g_exeBase));CheckSites(false,true);
+ g_titleContinued=true;ApplyReturnTitlePolicy();CheckSites(false,false);assert(g_returnTitlePolicyApplied);
+
  // Title-only ignores quest and DLC patches, and dominates rehook_on_return.
  NativeSites();g_cfg={};g_cfg.title_screen_only=true;g_cfg.rehook_on_return=true;g_titleContinued=false;g_startupLogoDone=false;
  assert(PatchAll(g_cfg,(HMODULE)g_exeBase));CheckSites(false,false);
@@ -770,9 +796,37 @@ int main(){
  assert(!memcmp(image+kTitleSceneRequest,kTitleSceneRequestExpected,5)&&!memcmp(image+0x25DD2E,submit,5)&&!memcmp(image+0x25D67E,create,5));
  CheckSites(false,false);
 
- // Now populate all remaining optional + new hook sites and verify ALL 30 hooks
- // install cleanly inside the 0x2000-byte hook arena!
+ // Now populate all remaining optional + Arena hook sites and verify ALL 43 hooks
+ // (30 v1.3.2 startup + 13 Arena) install cleanly inside the 0x4000-byte hook arena!
  g_cfg.title_screen_only = false;
+ g_cfg.title_only_hub = false;
+ g_cfg.use_arena_flow = true;
+ const unsigned char arenaAreaTrans[]   = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20};
+ const unsigned char arenaAreaUpd[]     = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x30};
+ const unsigned char arenaConfirm[]     = {0x40,0x56,0x48,0x83,0xEC,0x30};
+ const unsigned char arenaFinish[]      = {0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00};
+ const unsigned char arenaClose[]       = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10};
+ const unsigned char arenaGetEq[]       = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10};
+ const unsigned char arenaUpdate[]      = {0x48,0x8B,0xC4,0x55,0x53,0x57,0x48,0x8D,0x68,0xA1};
+ const unsigned char arenaSendEq[]      = {0x40,0x53,0x48,0x83,0xEC,0x70,0x48,0x8D,0x4C,0x24,0x20};
+ const unsigned char arenaSpawnPrev[]   = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10};
+ const unsigned char arenaApplyDone[]   = {0x48,0x8B,0xCB,0x48,0x83,0xC4,0x50};
+ const unsigned char arenaRestoreDone[] = {0x48,0x8B,0xCB,0x48,0x81,0xC4,0xC0,0x02,0x00,0x00};
+ const unsigned char arenaHoverDone[]   = {0x48,0x8B,0x5C,0x24,0x30};
+ const unsigned char arenaWpExtras[]    = {0x41,0xC6,0x86,0xA0,0x91,0x26,0x00,0x01};
+ memcpy(image + 0x1AC0FC0, arenaAreaTrans, sizeof(arenaAreaTrans));
+ memcpy(image + 0x255E00,  arenaAreaUpd,   sizeof(arenaAreaUpd));
+ memcpy(image + 0x1033180, arenaConfirm,   sizeof(arenaConfirm));
+ memcpy(image + 0x1035360, arenaFinish,    sizeof(arenaFinish));
+ memcpy(image + 0x10332D0, arenaClose,     sizeof(arenaClose));
+ memcpy(image + 0x1035200, arenaGetEq,     sizeof(arenaGetEq));
+ memcpy(image + 0x1036EE0, arenaUpdate,    sizeof(arenaUpdate));
+ memcpy(image + 0x1B64980, arenaSendEq,    sizeof(arenaSendEq));
+ memcpy(image + 0x1B467A0, arenaSpawnPrev, sizeof(arenaSpawnPrev));
+ memcpy(image + 0x1351364, arenaApplyDone, sizeof(arenaApplyDone));
+ memcpy(image + 0x135028F, arenaRestoreDone, sizeof(arenaRestoreDone));
+ memcpy(image + 0x1036EC9, arenaHoverDone, sizeof(arenaHoverDone));
+ memcpy(image + 0x13676CA, arenaWpExtras,  sizeof(arenaWpExtras));
  const unsigned char fontRefresh[] = {0xE8,0xC3,0xF1,0xB1,0x00};
  const unsigned char fontWarm[]    = {0xE8,0x29,0xE7,0xC1,0x00};
  const unsigned char fontWarmDf[]  = {0xE8,0x95,0x06,0xA0,0x00};
@@ -900,5 +954,5 @@ int main(){
  VirtualFree(image,0,MEM_RELEASE);
  puts("PASS: actual INI parsing/defaults, first entry retained, both return policies, soft re-entry, unknown-edit refusal.");
  puts("PASS: title-only timers without resource/selection/quest changes; real optional hooks absent; disabled behavior and mode precedence.");
- puts("PASS: all 30 startup + post-entry + DX11 lazy + DX12 placed-heap hooks fit cleanly within the 0x2000-byte hook arena.");
+ puts("PASS: all 43 startup + post-entry + DX11 lazy + DX12 placed-heap + Arena hooks fit cleanly within the 0x4000-byte hook arena.");
 }

@@ -1,4 +1,9 @@
-"""Create the self-contained release archive from a local successful build."""
+"""Create the self-contained release archive from a local successful build.
+
+Follows workspace packaging rules: the installable zip contains ONLY game-loaded
+files under nativePC/plugins/; documentation and reference files remain in the
+project directory.
+"""
 from pathlib import Path
 import csv
 import hashlib
@@ -9,13 +14,18 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / 'dist'
-VERSION = 'v1.3.2'
+VERSION = 'v1.4.0'
 
 
 def main():
     ini = (ROOT / 'auto_quest_start.ini').read_bytes()
     keys = re.findall(r'^([a-z0-9_]+)\s*=', ini.decode('utf-8-sig'), re.M)
-    if keys != ['enabled', 'title_screen_only', 'title_only_hub', 'rehook_on_return', 'save_slot', 'quest_id', 'dx11_fast', 'dx12_fast']:
+    expected_keys = [
+        'enabled', 'title_screen_only', 'title_only_hub', 'rehook_on_return',
+        'save_slot', 'quest_id', 'dx11_fast', 'dx12_fast',
+        'arena_equip_select', 'arena_equip_file', 'arena_dump_sets',
+    ]
+    if keys != expected_keys:
         raise ValueError(f'Unexpected public settings: {keys}')
     quests = (ROOT / 'quest_ids.csv').read_bytes()
     rows = list(csv.reader(io.StringIO(quests.decode('utf-8-sig'))))
@@ -24,12 +34,9 @@ def main():
     files = {
         'nativePC/plugins/auto_quest_start.dll': (ROOT / 'auto_quest_start.dll').read_bytes(),
         'nativePC/plugins/auto_quest_start.ini': ini,
-        'README.md': (ROOT / 'README.md').read_bytes(),
-        'CONFIGURATION.md': (ROOT / 'CONFIGURATION.md').read_bytes(),
-        'quest_id.csv': quests,
     }
     OUT.mkdir(exist_ok=True)
-    archive = OUT / f'Castle Schrade Launcher {VERSION}.zip'
+    archive = OUT / f'Castle_Schrade_Launcher-{VERSION}.zip'
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, data in files.items():
             z.writestr(name, data)
@@ -41,7 +48,11 @@ def main():
         'archive': archive.name,
         'sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
         'files': {n: hashlib.sha256(b).hexdigest() for n, b in files.items()},
-        'runtime_regression_test': 'live-verified DX11 and DX12 hub/quest startup, SharpPluginLoader UI (F9) compatibility, experimental MHW DLSS / Frame Generation compatibility with dx12_fast=1 (ID3D12Device vtable hook), map transitions, and return-to-title; configurable dx11_fast and dx12_fast toggles',
+        'runtime_regression_test': (
+            'v1.3.2 DX11/DX12 hub/quest startup, SPL F9, DLSS/FG compat + '
+            'Arena/Challenge Hub->uGUIArenaCounter flow, custom 1..64 presets with pagination, '
+            'player gear/loadout/item-loadout/layered/weapon-layered/item-bar/radial injection'
+        ),
     }
     (OUT / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(manifest, indent=2))

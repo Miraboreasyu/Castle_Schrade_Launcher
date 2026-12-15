@@ -1,4 +1,4 @@
-# 虚黑城启动器 / Castle Schrade Launcher — INI 配置说明
+# 虚黑城启动器 / Castle Schrade Launcher (v1.4.0) — INI 配置说明
 
 ## 中文
 
@@ -20,9 +20,12 @@ save_slot=0
 quest_id=66845
 dx11_fast=1
 dx12_fast=1
+arena_equip_select=auto
+arena_equip_file=
+arena_dump_sets=0
 ```
 
-请保留 `[auto_quest_start]` 分节名称和各配置项的英文拼写，只修改等号右侧的数字。以 `;` 开头的行是说明注释，不影响设置。建议用 UTF-8 保存，避免误存为 `.ini.txt`。
+请保留 `[auto_quest_start]` 分节名称和各配置项的英文拼写，只修改等号右侧的值。以 `;` 开头的行是说明注释，不影响设置。建议用 UTF-8 保存，避免误存为 `.ini.txt`。
 
 ### 标题、集会与任务模式
 
@@ -32,7 +35,7 @@ dx12_fast=1
 
 自动集会和自动任务模式均启用首次常驻构建预算优化及字形按需生成，无需新增 INI 项。`title_screen_only=1` 不启用这两项优化。包内默认仍为自动集会；要复现自动黑龙任务测试，设置 `title_only_hub=0`。
 
-优先级为 `title_screen_only` → `title_only_hub` → 自动任务模式。两者都为1时停在标题；两者都为0时自动进配置任务。旧 `title_only` 仍作为 `title_screen_only` 缺省值兼容，显式的新键优先。
+优先级为 `title_screen_only` → `title_only_hub` → 自动任务模式（含斗技大会选装流程）。`title_screen_only=1` 或 `title_only_hub=1` 启用时，不会自动进入任务或斗技大会。两者均为 0 时自动进入配置任务。旧 `title_only` 仍作为 `title_screen_only` 缺省值兼容，显式的新键优先。
 
 自动进集会示例：
 
@@ -80,7 +83,7 @@ title_only_hub=1
 
 填写任务的数字 ID，而不是任务名称。默认 `quest_id=66845` 对应“传说中的黑龙”（Fade to Black）。
 
-请在包内的 `quest_id.csv` 中查找任务名称，并把对应的“任务ID”填入此处。任务表仅供查询，不需要放进插件目录。
+请在仓库根目录的 `quest_ids.csv` 中查找任务名称，并把对应的“任务ID”填入此处。任务表仅供查询，不随安装 zip 分发，也不需要放进插件目录。
 
 例如：使用第二个存档，启动后进入黑龙任务：
 
@@ -103,11 +106,25 @@ quest_id=66845
 
 由于这两项图形底层优化处于早期阶段，如遇驱动兼容或画面/显存异常，可单独设为 `0` 并重启游戏以回退至原版图形资源路径。`title_screen_only=1` 时两者均不启用。
 
+### 斗技大会装备选择与自定义套装
+
+> 仅在自动任务模式（`title_screen_only=0` 且 `title_only_hub=0`）下生效；启动阶段共享全部跳过等待、预加载、字体/存档/DX11/DX12 加速。
+
+- **`arena_equip_select`**（默认 `auto`）：
+  - `auto`：当 `quest_id` 为斗技大会任务（`3000–4999`）或挑战任务（`63000–63999`），或配置了 `arena_equip_file` 时，启动后先进入集会区域（若存档开始区域既非星辰集会 `0x12E` 也非月辰集会 `0x132`，则自动路由到星辰集会 `0x12E`）并自动弹出游戏原生装备选择画面（`uGUIArenaCounter`），确认套装后再进入任务（原装备与道具袋由游戏原生机制自动备份，任务结束后自动还原）；普通任务保持一步直进。
+  - `always`：强制所有任务走装备选择流程（非斗技任务需配合 `arena_equip_file` 提供自定义套装；若任务无原版套装且未提供有效自定义文件，将记录日志并直接进入任务）。
+  - `never`：关闭装备选择画面，保持直接穿玩家当前装备进入任务的行为。
+  - **返回标题行为**：斗技选装流程仅对 `kDlcInitCall` 打补丁而不修改单阶段任务跳转，因此返回标题时自动恢复原生流程，不会因 `rehook_on_return=1` 再次重定向。
+- **`arena_dump_sets`**（默认 `0`）：设为 `1` 时，打开装备选择画面前自动在插件目录导出两份模板文件：`arena_equip_dump.ini`（任务原版套装，当任务存在 `rAcEquip` 时生成）与 `arena_player_equip_dump.ini`（玩家当前配装 + 全部非空装备登录组合，上限 64 组 + 道具登录组合 `1..80` 编号对照表）。
+- **`arena_equip_file`**（默认留空）：指定自定义套装 INI 文件路径（相对路径基于插件目录，如 `arena_equip_file=arena_equip_custom.ini`；完整字段示例参见仓库内 `arena_equip_example.ini`）。
+  - `[arena_equip]` 节配置 `set_count=1..64`（若省略或为 `0` 则按连续 `[set_0]`.. 自动推断；`1..4` 自动隐藏空槽；`6..64` 每页 5 组，键盘 `←`/`→` 或手柄十字键 `←`/`→` / `LT`/`RT` 翻页，受 `uGUIArenaCounter` 顶层焦点门控）。
+  - `[set_N]` 底板与同步支持：`base_player=current`、`base_loadout=<1..224>`、`base_item_loadout=<1..80>`、`base_set=<0-based>` / `base_quest=<ID>`，以及 `wp_type`/`wp_id`（切换武器类型会清除继承的武器专属扩展）、`bowgun_mods`、`head..charm`、`armor_levels`、`mantle1/2(_upgraded)`、`*_decos`、`kinsect_id`/`kinsect_level`、`special_upgrades`、`aug_*`、`layered`、`armor_pigments`、`layered_pigments`、`weapon_layered`、`pendant`、`custom_upgrades`、`safi_awakenings`、`items`/`ammo`（含 `player`）、`keep_item_bar`/`keep_radial`、`item_bar_loadout`、`radial_loadout`（离开斗技流程自动还原染色与轮盘）。
+
 ### 集会与 IN-Q
 
 集会设置沿用该存档中保存的设置，包括隐私偏好；请在游戏内修改并正常保存，无需在此 INI 中添加集会字段。
 
-IN-Q 使用它自己的配置。本 mod 的公开配置共八项，无需额外添加 IN-Q 相关配置项。
+IN-Q 使用它自己的配置。本 mod 的公开配置共十一项，无需额外添加 IN-Q 相关配置项。
 
 ### 常见问题
 
@@ -139,19 +156,22 @@ save_slot=0
 quest_id=66845
 dx11_fast=1
 dx12_fast=1
+arena_equip_select=auto
+arena_equip_file=
+arena_dump_sets=0
 ```
 
-Keep the section name `[auto_quest_start]` and the setting names unchanged. Edit only the numbers after `=`. Lines beginning with `;` are comments. Save as UTF-8 and make sure the filename does not end in `.ini.txt`.
+Keep the section name `[auto_quest_start]` and the setting names unchanged. Edit only the values after `=`. Lines beginning with `;` are comments. Save as UTF-8 and make sure the filename does not end in `.ini.txt`.
 
-### New mode switches
+### Startup modes & precedence (`title_screen_only > title_only_hub > quest/arena`)
 
-The shipped defaults are `title_screen_only=0`, `title_only_hub=1`, and `rehook_on_return=0`. The old `title_only` key is a fallback for title_screen_only; an explicit new key wins.
+The shipped defaults are `title_screen_only=0`, `title_only_hub=1`, and `rehook_on_return=0`. The old `title_only` key is a fallback for `title_screen_only`; an explicit new key wins.
 
-- `title_screen_only=0, title_only_hub=1` automatically selects the configured save and creates its saved session, then uses native hub/progression entry. Prefetching and resource trimming stay enabled. Quest redirection is disabled, including on return to title. The screen-only mode has higher priority.
+- `title_screen_only=0, title_only_hub=1` automatically selects the configured save and creates its saved session, then uses native hub/progression entry (using the save's start-area preference). Prefetching and resource trimming stay enabled. Quest redirection and Arena equip flow are disabled, including on return to title. `title_screen_only=1` has higher priority.
 
-- `title_screen_only=1` shortens known fixed waits and retains the native Logo-completion skip. Native resource loading, manual save selection and native game entry are preserved. Automatic save/session actions, quest redirection, prefetching and resource trimming are disabled. This mode overrides `rehook_on_return`; it does not use save_slot or quest_id to choose for the player.
-- `title_screen_only=0, title_only_hub=0, rehook_on_return=0` keeps the first automatic startup, then restores native save-entry instructions on the next title visit. Later manual save selections follow the selected character's normal hub/progression rules.
-- `title_screen_only=0, title_only_hub=0, rehook_on_return=1` keeps the previous behavior. Later title visits allow manual save selection, then redirect that selected character to the configured quest.
+- `title_screen_only=1` shortens known fixed waits and retains the native Logo-completion skip. Native resource loading, manual save selection and native game entry are preserved. Automatic save/session actions, quest redirection, Arena equip flow, prefetching and resource trimming are disabled. This mode overrides `rehook_on_return`; it does not use `save_slot` or `quest_id` to choose for the player.
+- `title_screen_only=0, title_only_hub=0, rehook_on_return=0` keeps the first automatic quest/Arena startup, then restores native save-entry instructions on the next title visit. Later manual save selections follow the selected character's normal hub/progression rules.
+- `title_screen_only=0, title_only_hub=0, rehook_on_return=1` keeps the previous behavior for normal direct-quest entry (later manual save selections redirect to `quest_id`). Note: when the Arena equipment-selection flow is active, returning to title restores `kDlcInitCall` cleanly and does not re-redirect to the quest.
 
 Real asynchronous readiness and I/O completion remain native. Restart after edits. Existing custom configurations can add the two keys without replacing save_slot or quest_id. Mode switches and saved start-location routing have been verified in-game by the user; build and fixture checks cover configuration and patch boundaries.
 
@@ -174,7 +194,7 @@ Slot numbering starts at **0**. The mod uses only the selected slot; an empty sl
 
 Enter the numeric quest ID, not its name. The default, `66845`, is **Fade to Black**.
 
-Look up your quest in the included `quest_id.csv` and copy its ID into this setting. The CSV is a reference list and does not need to be installed in the plugins folder.
+Look up your quest in the repository's `quest_ids.csv` and copy its ID into this setting. The CSV is a reference list (not packaged in the installable plugin zip) and does not need to be installed in the plugins folder.
 
 Example: use the second save slot and enter Fade to Black:
 
@@ -197,11 +217,24 @@ Choose a quest that your character can normally accept. A numeric ID passing val
 
 Because these low-level graphics optimizations are experimental, set either option to `0` and restart the game if you encounter any driver compatibility, rendering, or VRAM issues. Neither option is active when `title_screen_only=1`.
 
+### Arena equipment selection & custom preset sets
+
+> Active only in automatic quest mode (`title_screen_only=0` and `title_only_hub=0`). Shares all startup timer skips, prefetching, font/save/DX11/DX12 accelerations with hub and direct-quest modes.
+
+- **`arena_equip_select`** (default `auto`):
+  - `auto`: For Arena (`3000–4999`) / Challenge (`63000–63999`) quests, or when `arena_equip_file` is set, enters the Gathering Hub (redirecting non-Hub start preferences to Astera Hub `0x12E`) and opens the native `uGUIArenaCounter` equipment selector before departing.
+  - `always`: Always open the equipment selector (non-Arena quests require `arena_equip_file`; if a quest has 0 presets and no valid custom file, the plugin logs and departs directly without opening the UI).
+  - `never`: Disable Arena equipment selection and keep direct quest entry.
+- **`arena_dump_sets`** (default `0`): Set to `1` to export `arena_equip_dump.ini` (quest vanilla presets, when present) and `arena_player_equip_dump.ini` (live equipped gear + all populated Equipment Loadouts up to 64 sets + Item Loadout `1..80` reference list).
+- **`arena_equip_file`** (default empty): Path to a custom preset INI (relative paths resolve next to the DLL; see `arena_equip_example.ini` in the repository).
+  - `[arena_equip]`: `set_count=1..64` (inferred from contiguous `[set_0]..` when `0`/omitted; `1..4` hides empty slots; `6..64` paginates 5/page via keyboard `Left`/`Right` or gamepad `D-Pad Left/Right` / `LT`/`RT`, gated on top-level `uGUIArenaCounter` focus).
+  - `[set_N]` bases & overrides: `base_player=current`, `base_loadout=1..224`, `base_item_loadout=1..80`, `base_set`/`base_quest`, plus `wp_type`/`wp_id` (changing `wp_type` clears inherited weapon-specific extras), `bowgun_mods`, `head..charm`, `armor_levels`, `mantle1/2(_upgraded)`, `*_decos`, `kinsect_id`/`kinsect_level`, `special_upgrades`, `aug_*`, `layered`, `armor_pigments`, `layered_pigments`, `weapon_layered`, `pendant`, `custom_upgrades`, `safi_awakenings`, `items`/`ammo` (including `player`), `keep_item_bar`/`keep_radial`, `item_bar_loadout`, and `radial_loadout` (pigments and radial menu are restored automatically on Arena exit).
+
 ### Session settings and IN-Q
 
 Gathering-session settings, including privacy preferences, are inherited from the selected save. Change and save those settings in the game; do not add session fields to this INI.
 
-IN-Q keeps its own configuration. No additional IN-Q settings are required in this mod's INI. The public configuration consists of eight options.
+IN-Q keeps its own configuration. No additional IN-Q settings are required in this mod's INI. The public configuration consists of eleven options.
 
 ### Troubleshooting
 
