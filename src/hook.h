@@ -57,4 +57,8 @@ bool WriteMem(std::uintptr_t addr, const void* bytes, std::size_t n);
 bool InstallCtxHook(std::uintptr_t site, std::size_t len, Handler h,
                     const std::uint8_t* displaced, std::size_t dlen);
 
+// 仅当 site 当前为 E9 相对跳转（且后续 len-5 字节为 0x90 NOP 填充）时，将其恢复为 orig。
+// 用于启动失败/超时回滚，不会误覆盖已被其他模块改动的代码。
+bool RestorePatchedJump(std::uintptr_t site, std::size_t len, const std::uint8_t* orig);
+
 } // namespace hook

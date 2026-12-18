@@ -21,11 +21,24 @@ quest_id=66845
 dx11_fast=1
 dx12_fast=1
 arena_equip_select=auto
-arena_equip_file=
-arena_dump_sets=0
 ```
 
 请保留 `[auto_quest_start]` 分节名称和各配置项的英文拼写，只修改等号右侧的值。以 `;` 开头的行是说明注释，不影响设置。建议用 UTF-8 保存，避免误存为 `.ini.txt`。
+
+### 可选 mhw_overlay.dll 面板
+
+`mhw_overlay.dll` 接入完全可选。安装后，本插件在统一面板中注册 `Launcher` 分页（默认按 `F10` 或手柄 `LB+Back` 打开）；未安装时后台注册自动无害跳过，不构成强制依赖。
+
+面板在任意模式下均可预先修改并自动保存全部 9 项公开 INI 选项：`enabled`、三选一启动模式（映射 `title_screen_only` / `title_only_hub`）、`save_slot`、`quest_id`、`arena_equip_select`、`rehook_on_return`、`dx11_fast` 与 `dx12_fast`。启动模式三选一具体映射为：
+
+- `title_screen_only=0, title_only_hub=1`：自动进入集会（默认）。
+- `title_screen_only=0, title_only_hub=0`：自动进入指定任务 / 斗技。
+- `title_screen_only=1, title_only_hub=0`：仅加速标题 / 手动选档。
+
+面板附带当前模式提示与“切为自动进入任务”一键按钮。即使本次启动为 `enabled=0`，也可在面板中重新启用并预改其他选项；本次启动仍不安装任何游戏 hook，也不修改游戏内存。
+
+- **内嵌任务目录**：内嵌由 `quest_ids.csv` 生成的 512 条官方任务目录（`src/quest_catalog.h`），运行时不依赖磁盘 CSV。提供热门快捷按钮、8 个官方分类筛选（大师活动、斗技大会、挑战任务、特别任务、大师自由、下位上位活动、下位上位自由、主线任务）、按中文名 / 英文名 / 数字 ID 的即时搜索、可滚动的人类可读点选列表，以及手动 `quest_id` 输入框。
+- **自动写回**：每次修改立即通过临时文件原子替换 `auto_quest_start.ini`，保留原有注释、空行、换行风格与其他分节，并去重同名键。所有修改仅在下次重启游戏后生效，不热更新当前运行中的配置。
 
 ### 标题、集会与任务模式
 
@@ -35,7 +48,7 @@ arena_dump_sets=0
 
 自动集会和自动任务模式均启用首次常驻构建预算优化及字形按需生成，无需新增 INI 项。`title_screen_only=1` 不启用这两项优化。包内默认仍为自动集会；要复现自动黑龙任务测试，设置 `title_only_hub=0`。
 
-优先级为 `title_screen_only` → `title_only_hub` → 自动任务模式（含斗技大会选装流程）。`title_screen_only=1` 或 `title_only_hub=1` 启用时，不会自动进入任务或斗技大会。两者均为 0 时自动进入配置任务。旧 `title_only` 仍作为 `title_screen_only` 缺省值兼容，显式的新键优先。
+优先级为 `title_screen_only` → `title_only_hub` → 自动任务模式（含原生斗技/挑战选装流程）。`title_screen_only=1` 或 `title_only_hub=1` 启用时，不会自动进入任务或斗技大会。两者均为 0 时自动进入配置任务。旧 `title_only` 仍作为 `title_screen_only` 缺省值兼容，显式的新键优先。
 
 自动进集会示例：
 
@@ -60,14 +73,23 @@ title_only_hub=1
 
 随包配置默认 `title_screen_only=0`、`title_only_hub=1`，`rehook_on_return=0`；如仍有旧 `title_only`，则用于前者的缺省值。只首次自动进任务可在两个模式均为0时设置 `rehook_on_return=0`；只想快速到标题后手动开始请设 `title_screen_only=1`。修改后重启游戏。
 
-模式开关和存档开始区域修复已通过用户游戏内验证；构建与模式夹具检查补充覆盖配置和补丁边界。
+模式开关和存档开始区域修复已通过用户游戏内验证；构建与模式夹具检查补充覆盖配置安全降级、启动回滚、返回标题恢复范围和补丁边界。
 
-未填写模式项时，保留兼容旧版的任务模式缺省值；删除 INI 不等于停用。
+有效的 INI 中未填写模式项时，保留兼容旧版的任务模式缺省值；但删除 INI 或缺少 `[auto_quest_start]` 时会安全降级为 `title_screen_only=1`，并非停用。
+
+### 缺失或无效配置的安全降级
+
+- 缺少、无法打开 `auto_quest_start.ini`，或文件中没有 `[auto_quest_start]` 节：插件保持启用，但安全降级为 `title_screen_only=1`（停在手动选档），并在日志中写明原因。
+- 自动模式下，`save_slot` 无效或越界（仅允许 `0 / 1 / 2`）、自动任务模式下 `quest_id` 无效或越界（仅允许 `101–67809`），或 `title_only` / `title_screen_only` / `title_only_hub` / `rehook_on_return` 无法解析为整数时，不再静默改选 0 号槽或 66845 黑龙，而是降级为 `title_screen_only=1` 并在日志中写明原因；自动集会、任务重定向与斗技流程同时关闭。
+- `quest_id` 在自动集会或仅标题模式下不参与任务跳转，无效值会被忽略并记录日志；`save_slot` 在仅标题模式下也仅记录日志，不触发降级。
+- `enabled` 应填写 `0` 或 `1`；空值或无法解析为整数的非法值会直接停用插件（不安装 hook、不修改游戏内存），并在日志中说明原因。
+- `arena_equip_select` 非法时回退 `auto`；`dx11_fast` 或 `dx12_fast` 非法时分别停用对应加速，不触发手动选档降级。
 
 ### enabled：总开关
 
-- `enabled=1`：启用 mod，包括跳过开场 Splash Screen、自动选择存档并进入指定任务。
-- `enabled=0`：停用整个 mod，不执行上述功能。此时也不会跳过开场。
+- `enabled=1`：启用 mod；自动进入集会还是任务由下述模式开关决定。
+- `enabled=0`：停用整个 mod，不安装 hook、不修改游戏内存，也不会跳过开场。若安装了可选的 `mhw_overlay.dll`，仍可在面板中将其改回 `1`，并在下次重启后重新启用。
+- `enabled` 写入空值或无法解析为整数的非法值（如 `abc`）时直接安全停用，并在日志中说明原因。
 
 修改总开关后同样需要重启游戏。
 
@@ -77,13 +99,15 @@ title_only_hub=1
 - `save_slot=1`：第二个存档位。
 - `save_slot=2`：第三个存档位。
 
-这里从 **0** 开始编号，不是从 1 开始。只会使用指定槽位；如果指定槽位为空，不会自动切换到其他存档。请填写 0、1 或 2，其他数值会回退到 0。
+这里从 **0** 开始编号，不是从 1 开始。只会使用指定槽位；如果指定槽位为空，不会自动切换到其他存档。请填写 0、1 或 2；自动模式下无效或越界会按上文安全降级为 `title_screen_only=1`，不会静默改选 0 号槽。仅标题模式下该值会被忽略并记录日志。
 
 ### quest_id：启动后进入哪个任务
 
 填写任务的数字 ID，而不是任务名称。默认 `quest_id=66845` 对应“传说中的黑龙”（Fade to Black）。
 
-请在仓库根目录的 `quest_ids.csv` 中查找任务名称，并把对应的“任务ID”填入此处。任务表仅供查询，不随安装 zip 分发，也不需要放进插件目录。
+请在仓库根目录的 `quest_ids.csv` 中查找任务名称，并把对应的“任务ID”填入此处。任务表仅供查询，不随安装 zip 分发，也不需要放进插件目录。安装可选的 `mhw_overlay.dll` 时，也可直接在面板内嵌目录中搜索并点选，运行时不依赖该 CSV 文件。
+
+`quest_id` 必须是 `101–67809` 范围内的整数。自动任务模式中无效或越界会安全降级为 `title_screen_only=1` 并记录原因，不会静默改用 `66845`；在自动集会或仅标题模式下不参与任务跳转，无效值会被忽略并记录日志。
 
 例如：使用第二个存档，启动后进入黑龙任务：
 
@@ -104,35 +128,35 @@ quest_id=66845
   - **加载时机说明**：MHW 在完成 DX11 设备与启动期着色器初始化之后才动态加载 `dinput8.dll`。若仅安装 Stracker's Loader，`dx11_fast` 会在着色器已构建完毕后安装（自动无害跳过，无副作用）；若同时安装了会在进程启动期提前预加载 `dinput8.dll` 的加载器（如 SharpPluginLoader `winmm.dll` 并配置 `"PreloadDLLs": ["dinput8.dll"]`），则可完整拦截并加速 DX11 启动期着色器与查询池创建。
 - `dx12_fast=1`（默认）：在 DX12 模式下启用实验性加载加速（使用 64MB `ID3D12Heap` Placed Resource 池化分配默认堆纹理与缓冲区，减少驱动内核分配开销）。仅安装 Stracker's Loader 即可完整生效；设为 `0` 时不安装任何 DX12 加速 hook。
 
-由于这两项图形底层优化处于早期阶段，如遇驱动兼容或画面/显存异常，可单独设为 `0` 并重启游戏以回退至原版图形资源路径。`title_screen_only=1` 时两者均不启用。
+由于这两项图形底层优化处于早期阶段，如遇驱动兼容或画面/显存异常，可单独设为 `0` 并重启游戏以回退至原版图形资源路径。非法值只会停用对应加速并记录日志，不影响其余配置解析。`title_screen_only=1` 时两者均不启用。
 
-### 斗技大会装备选择与自定义套装
+### 原生斗技 / 挑战任务选装
 
-> 仅在自动任务模式（`title_screen_only=0` 且 `title_only_hub=0`）下生效；启动阶段共享全部跳过等待、预加载、字体/存档/DX11/DX12 加速。
+> 仅在自动任务模式（`title_screen_only=0` 且 `title_only_hub=0`）下生效；启动阶段共享全部跳过等待、预加载、字体/存档/DX11/DX12 加速。本插件只调用游戏原生斗技/挑战任务选装流程，不注入或修改任何装备、防具/武器幻化、染色、道具栏或快捷轮盘。旧版自定义斗技装备功能已彻底移除：`arena_equip_file`、`arena_dump_sets` 与 `arena_equip_example.ini` 已不再是配置项或仓库文件，也不会读取自定义套装或导出任何配装文件。
 
 - **`arena_equip_select`**（默认 `auto`）：
-  - `auto`：当 `quest_id` 为斗技大会任务（`3000–4999`）或挑战任务（`63000–63999`），或配置了 `arena_equip_file` 时，启动后先进入集会区域（若存档开始区域既非星辰集会 `0x12E` 也非月辰集会 `0x132`，则自动路由到星辰集会 `0x12E`）并自动弹出游戏原生装备选择画面（`uGUIArenaCounter`），确认套装后再进入任务（原装备与道具袋由游戏原生机制自动备份，任务结束后自动还原）；普通任务保持一步直进。
-  - `always`：强制所有任务走装备选择流程（非斗技任务需配合 `arena_equip_file` 提供自定义套装；若任务无原版套装且未提供有效自定义文件，将记录日志并直接进入任务）。
-  - `never`：关闭装备选择画面，保持直接穿玩家当前装备进入任务的行为。
-  - **返回标题行为**：斗技选装流程仅对 `kDlcInitCall` 打补丁而不修改单阶段任务跳转，因此返回标题时自动恢复原生流程，不会因 `rehook_on_return=1` 再次重定向。
-- **`arena_dump_sets`**（默认 `0`）：设为 `1` 时，打开装备选择画面前自动在插件目录导出两份模板文件：`arena_equip_dump.ini`（任务原版套装，当任务存在 `rAcEquip` 时生成）与 `arena_player_equip_dump.ini`（玩家当前配装 + 全部非空装备登录组合，上限 64 组 + 道具登录组合 `1..80` 编号对照表）。
-- **`arena_equip_file`**（默认留空）：指定自定义套装 INI 文件路径（相对路径基于插件目录，如 `arena_equip_file=arena_equip_custom.ini`；完整字段示例参见仓库内 `arena_equip_example.ini`）。
-  - `[arena_equip]` 节配置 `set_count=1..64`（若省略或为 `0` 则按连续 `[set_0]`.. 自动推断；`1..4` 自动隐藏空槽；`6..64` 每页 5 组，键盘 `←`/`→` 或手柄十字键 `←`/`→` / `LT`/`RT` 翻页，受 `uGUIArenaCounter` 顶层焦点门控）。
-  - `[set_N]` 底板与同步支持：`base_player=current`、`base_loadout=<1..224>`、`base_item_loadout=<1..80>`、`base_set=<0-based>` / `base_quest=<ID>`，以及 `wp_type`/`wp_id`（切换武器类型会清除继承的武器专属扩展）、`bowgun_mods`、`head..charm`、`armor_levels`、`mantle1/2(_upgraded)`、`*_decos`、`kinsect_id`/`kinsect_level`、`special_upgrades`、`aug_*`、`layered`、`armor_pigments`、`layered_pigments`、`weapon_layered`、`pendant`、`custom_upgrades`、`safi_awakenings`、`items`/`ammo`（含 `player`）、`keep_item_bar`/`keep_radial`、`item_bar_loadout`、`radial_loadout`（离开斗技流程自动还原染色与轮盘）。
+  - `auto`：当 `quest_id` 为斗技大会任务（`3000–4999`）或挑战任务（`63000–63999`）时，启动后先进入集会区域（若存档开始区域既非星辰集会 `0x12E` 也非月辰集会 `0x132`，则临时路由到星辰集会 `0x12E`）并打开游戏原生 `uGUIArenaCounter` 装备选择界面；玩家在原生界面选择任务自带预设并确认后，由游戏原生流程出发，装备备份与还原也由游戏原生机制处理。普通任务保持一步直进。
+  - `always`：对所有任务都尝试进入集会并打开原生装备选择界面；若该任务没有原版斗技套装（0 组），插件会记录日志并直接出发，不弹出选择界面。
+  - `never`：不进入原生选装流程，直接出发。
+  - `arena_equip_select` 写入无法识别的值时回退 `auto` 并记录日志。
+  - 若玩家取消或关闭原生装备选择界面，插件记录日志并停留在集会，不自动出发。
+  - **返回标题行为**：斗技选装流程只使用其所需的启动位点；返回标题时仅恢复本插件实际修改过的位点，不会检查或覆盖其他 Mod 对未改位点的修改，也不会因 `rehook_on_return=1` 再次重定向到任务。
 
 ### 集会与 IN-Q
 
 集会设置沿用该存档中保存的设置，包括隐私偏好；请在游戏内修改并正常保存，无需在此 INI 中添加集会字段。
 
-IN-Q 使用它自己的配置。本 mod 的公开配置共十一项，无需额外添加 IN-Q 相关配置项。
+IN-Q 使用它自己的配置。本 mod 的公开配置共 9 项：`enabled`、`title_screen_only`、`title_only_hub`、`rehook_on_return`、`save_slot`、`quest_id`、`dx11_fast`、`dx12_fast`、`arena_equip_select`；旧版 `title_only` 仅作为 `title_screen_only` 的兼容缺省值，不计入这 9 项。无需额外添加 IN-Q 相关配置项。
 
 ### 常见问题
 
 **改了配置没有变化？** 确认已经退出并重新启动游戏，改的是游戏插件目录里的配置，而不是下载目录中的副本；确认文件名没有变成 `auto_quest_start.ini.txt`。
 
+**配置缺失或写错为什么停在标题？** 插件会按上文安全降级为 `title_screen_only=1`，停在手动选档而不是自动选槽或进任务；具体原因写在 DLL 旁的 `auto_quest_start.log`。
+
 **选了第二个存档却不对？** 第二个存档对应 `save_slot=1`；第三个对应 `save_slot=2`。
 
-**想临时恢复正常启动？** 将 `enabled` 改为 `0`，保存并重启游戏。不要删除配置文件来停用，因为缺省总开关是启用。
+**想临时恢复正常启动？** 将 `enabled` 改为 `0`，保存并重启游戏。不要通过删除配置文件来停用：缺失 INI 会保持启用，但安全降级为 `title_screen_only=1` 停在手动选档并记录原因。
 
 ---
 
@@ -157,11 +181,24 @@ quest_id=66845
 dx11_fast=1
 dx12_fast=1
 arena_equip_select=auto
-arena_equip_file=
-arena_dump_sets=0
 ```
 
 Keep the section name `[auto_quest_start]` and the setting names unchanged. Edit only the values after `=`. Lines beginning with `;` are comments. Save as UTF-8 and make sure the filename does not end in `.ini.txt`.
+
+### Optional `mhw_overlay.dll` panel
+
+`mhw_overlay.dll` integration is fully optional. When installed, the plugin registers a `Launcher` tab in the unified overlay (opened by default with `F10` or gamepad `LB+Back`); when it is absent, background registration harmlessly skips, with no mandatory dependency.
+
+In any mode, the panel can pre-edit and automatically save all nine public INI options: `enabled`, a three-way startup-mode selector mapped to `title_screen_only` / `title_only_hub`, `save_slot`, `quest_id`, `arena_equip_select`, `rehook_on_return`, `dx11_fast`, and `dx12_fast`. The three startup-mode choices map as follows:
+
+- `title_screen_only=0, title_only_hub=1`: Auto Hub (default).
+- `title_screen_only=0, title_only_hub=0`: Auto Quest / Arena.
+- `title_screen_only=1, title_only_hub=0`: Title-Only acceleration / manual save selection.
+
+The panel includes current-mode guidance and a one-click **Switch to Auto Quest** button. Even when the current launch started with `enabled=0`, you can re-enable the plugin and pre-edit other options in the panel; that launch still installs no game hooks and modifies no game memory.
+
+- **Embedded quest catalog**: The panel embeds all 512 official quests in `src/quest_catalog.h` (generated from `quest_ids.csv`), with no runtime dependency on a CSV on disk. It provides popular quick-pick buttons, eight official category filters (`大师活动` Master Rank Events, `斗技大会` Arena, `挑战任务` Challenge Quests, `特别任务` Special Assignments, `大师自由` Master Rank Optional, `下位上位活动` Low/High Rank Events, `下位上位自由` Low/High Rank Optional, `主线任务` Assigned), instant search by Chinese name, English name, or numeric ID, a scrollable human-readable selection list, and a manual `quest_id` input field.
+- **Automatic writeback**: Every edit immediately writes a temporary file and atomically replaces `auto_quest_start.ini`, preserving existing comments, blank lines, newline style, and other sections while deduplicating repeated keys. All changes take effect only after the next game restart and are not hot-reloaded into the running configuration.
 
 ### Startup modes & precedence (`title_screen_only > title_only_hub > quest/arena`)
 
@@ -171,14 +208,23 @@ The shipped defaults are `title_screen_only=0`, `title_only_hub=1`, and `rehook_
 
 - `title_screen_only=1` shortens known fixed waits and retains the native Logo-completion skip. Native resource loading, manual save selection and native game entry are preserved. Automatic save/session actions, quest redirection, Arena equip flow, prefetching and resource trimming are disabled. This mode overrides `rehook_on_return`; it does not use `save_slot` or `quest_id` to choose for the player.
 - `title_screen_only=0, title_only_hub=0, rehook_on_return=0` keeps the first automatic quest/Arena startup, then restores native save-entry instructions on the next title visit. Later manual save selections follow the selected character's normal hub/progression rules.
-- `title_screen_only=0, title_only_hub=0, rehook_on_return=1` keeps the previous behavior for normal direct-quest entry (later manual save selections redirect to `quest_id`). Note: when the Arena equipment-selection flow is active, returning to title restores `kDlcInitCall` cleanly and does not re-redirect to the quest.
+- `title_screen_only=0, title_only_hub=0, rehook_on_return=1` keeps the previous behavior for normal direct-quest entry (later manual save selections redirect to `quest_id`). Note: when the native Arena selection flow is active, returning to title restores only the patch sites this plugin actually modified and does not re-redirect to the quest.
 
-Real asynchronous readiness and I/O completion remain native. Restart after edits. Existing custom configurations can add the two keys without replacing save_slot or quest_id. Mode switches and saved start-location routing have been verified in-game by the user; build and fixture checks cover configuration and patch boundaries.
+Real asynchronous readiness and I/O completion remain native. Restart after edits. The removed custom-Arena keys are no longer read; the public configuration consists of nine settings, with legacy `title_only` accepted only as a fallback for `title_screen_only`. Mode switches and saved start-location routing have been verified in-game; build and fixture checks cover configuration fallback, startup rollback, return-title scope, native Arena flow, and patch boundaries.
+
+### Safe fallback for missing or invalid configuration
+
+- A missing or unreadable `auto_quest_start.ini`, or a file without the `[auto_quest_start]` section, keeps the plugin enabled but safely falls back to `title_screen_only=1` (manual save selection) and logs the reason.
+- In automatic modes, an invalid or out-of-range `save_slot` (only `0 / 1 / 2` are allowed), an invalid or out-of-range `quest_id` in automatic quest mode (only `101–67809` is allowed), or a non-integer `title_only` / `title_screen_only` / `title_only_hub` / `rehook_on_return` no longer silently chooses slot 0 or quest `66845`; the plugin falls back to `title_screen_only=1`, logs the reason, and disables automatic hub entry, redirection, and the Arena flow.
+- `quest_id` is ignored and logged when it is not used by automatic quest entry (native hub or title-screen-only modes); an invalid `save_slot` is likewise only logged in title-screen-only mode.
+- `enabled` should be `0` or `1`; an empty value or non-integer invalid value directly disables the plugin (no hooks and no memory changes) and logs the reason.
+- An invalid `arena_equip_select` falls back to `auto`; an invalid `dx11_fast` or `dx12_fast` disables only that acceleration and does not trigger manual-save fallback.
 
 ### enabled — Master switch
 
-- `1`: Enable the mod, including splash-screen skipping, automatic save selection, and automatic quest entry.
-- `0`: Disable the entire mod, including splash-screen skipping.
+- `1`: Enable the mod; the mode switches determine whether startup enters the hub or a quest.
+- `0`: Disable the entire mod, including splash-screen skipping, hooks, and memory changes. With the optional `mhw_overlay.dll` panel installed, you can still re-enable it there; the new value takes effect after the next restart.
+- An empty or non-integer invalid value (for example `abc`) safely disables the plugin and logs the reason.
 
 Restart the game after changing this setting.
 
@@ -188,13 +234,15 @@ Restart the game after changing this setting.
 - `1`: Second save slot.
 - `2`: Third save slot.
 
-Slot numbering starts at **0**. The mod uses only the selected slot; an empty slot does not trigger automatic selection of another character. Use 0, 1, or 2; other values fall back to slot 0.
+Slot numbering starts at **0**. The mod uses only the selected slot; an empty slot does not trigger automatic selection of another character. Use `0`, `1`, or `2`; an invalid or out-of-range value triggers the safe fallback to `title_screen_only=1` in automatic modes instead of silently choosing slot 0. It is ignored and logged in title-screen-only mode.
 
 ### quest_id — Quest selection
 
 Enter the numeric quest ID, not its name. The default, `66845`, is **Fade to Black**.
 
-Look up your quest in the repository's `quest_ids.csv` and copy its ID into this setting. The CSV is a reference list (not packaged in the installable plugin zip) and does not need to be installed in the plugins folder.
+Look up your quest in the repository's `quest_ids.csv` and copy its ID into this setting. The CSV is a reference list (not packaged in the installable plugin zip) and does not need to be installed in the plugins folder. With the optional `mhw_overlay.dll` panel installed, you can also search and select directly from its embedded catalog, which has no runtime dependency on the CSV file.
+
+`quest_id` must be an integer in the `101–67809` range. An invalid or out-of-range value in automatic quest mode safely falls back to `title_screen_only=1` and logs the reason instead of silently using `66845`. It is ignored and logged when automatic quest entry is not active (native hub or title-screen-only modes).
 
 Example: use the second save slot and enter Fade to Black:
 
@@ -215,29 +263,30 @@ Choose a quest that your character can normally accept. A numeric ID passing val
   - **Load-order note**: MHW initializes DX11 and compiles `ShaderPackage` *before* dynamically calling `LoadLibrary("dinput8.dll")`. With Stracker's Loader (`dinput8.dll`) alone, `dx11_fast` arrives after early DX11 shader compilation has already finished (acting as a harmless no-op). When `dinput8.dll` is preloaded at process start (for example, when SharpPluginLoader `winmm.dll` is installed with `"PreloadDLLs": ["dinput8.dll"]`), `dx11_fast` intercepts early DX11 init in time.
 - `dx12_fast=1` (default): Enables experimental DX12 loading acceleration (64 MB `ID3D12Heap` placed-resource sub-allocators for default-heap textures and buffers). Works out of the box with Stracker's Loader alone; setting `0` skips installing all DX12 acceleration hooks.
 
-Because these low-level graphics optimizations are experimental, set either option to `0` and restart the game if you encounter any driver compatibility, rendering, or VRAM issues. Neither option is active when `title_screen_only=1`.
+Because these low-level graphics optimizations are experimental, set either option to `0` and restart the game if you encounter any driver compatibility, rendering, or VRAM issues. An invalid value disables only that optimization and is logged without affecting other settings. Neither option is active when `title_screen_only=1`.
 
-### Arena equipment selection & custom preset sets
+### Native Arena / Challenge selection
 
-> Active only in automatic quest mode (`title_screen_only=0` and `title_only_hub=0`). Shares all startup timer skips, prefetching, font/save/DX11/DX12 accelerations with hub and direct-quest modes.
+> Active only in automatic quest mode (`title_screen_only=0` and `title_only_hub=0`). Shares all startup timer skips, prefetching, font/save/DX11/DX12 accelerations with hub and direct-quest modes. This plugin only invokes the game's native Arena/Challenge selection flow and never injects or modifies equipment, armor/weapon layered appearance, pigments, item bar order, or radial menus. The former custom-Arena feature has been removed: `arena_equip_file`, `arena_dump_sets`, and `arena_equip_example.ini` are no longer settings or repository files, and no custom sets are read or equipment dumps exported.
 
 - **`arena_equip_select`** (default `auto`):
-  - `auto`: For Arena (`3000–4999`) / Challenge (`63000–63999`) quests, or when `arena_equip_file` is set, enters the Gathering Hub (redirecting non-Hub start preferences to Astera Hub `0x12E`) and opens the native `uGUIArenaCounter` equipment selector before departing.
-  - `always`: Always open the equipment selector (non-Arena quests require `arena_equip_file`; if a quest has 0 presets and no valid custom file, the plugin logs and departs directly without opening the UI).
-  - `never`: Disable Arena equipment selection and keep direct quest entry.
-- **`arena_dump_sets`** (default `0`): Set to `1` to export `arena_equip_dump.ini` (quest vanilla presets, when present) and `arena_player_equip_dump.ini` (live equipped gear + all populated Equipment Loadouts up to 64 sets + Item Loadout `1..80` reference list).
-- **`arena_equip_file`** (default empty): Path to a custom preset INI (relative paths resolve next to the DLL; see `arena_equip_example.ini` in the repository).
-  - `[arena_equip]`: `set_count=1..64` (inferred from contiguous `[set_0]..` when `0`/omitted; `1..4` hides empty slots; `6..64` paginates 5/page via keyboard `Left`/`Right` or gamepad `D-Pad Left/Right` / `LT`/`RT`, gated on top-level `uGUIArenaCounter` focus).
-  - `[set_N]` bases & overrides: `base_player=current`, `base_loadout=1..224`, `base_item_loadout=1..80`, `base_set`/`base_quest`, plus `wp_type`/`wp_id` (changing `wp_type` clears inherited weapon-specific extras), `bowgun_mods`, `head..charm`, `armor_levels`, `mantle1/2(_upgraded)`, `*_decos`, `kinsect_id`/`kinsect_level`, `special_upgrades`, `aug_*`, `layered`, `armor_pigments`, `layered_pigments`, `weapon_layered`, `pendant`, `custom_upgrades`, `safi_awakenings`, `items`/`ammo` (including `player`), `keep_item_bar`/`keep_radial`, `item_bar_loadout`, and `radial_loadout` (pigments and radial menu are restored automatically on Arena exit).
+  - `auto`: For Arena (`3000–4999`) / Challenge (`63000–63999`) quests, enters the Gathering Hub (routing other start preferences to Astera Hub `0x12E`) and opens the native `uGUIArenaCounter` selector; the player chooses a game-provided preset and confirms, then departs through the native flow. Equipment backup and restoration also follow native game behavior. Normal quests use direct entry.
+  - `always`: Attempts the native selector for every quest; if a quest has 0 vanilla Arena sets, the plugin logs and departs directly without opening the selector.
+  - `never`: Skips the native selection flow and departs directly.
+  - An unrecognized `arena_equip_select` value falls back to `auto` and is logged.
+  - If the player cancels or closes the native selector, the plugin logs it and remains in the Gathering Hub without departing.
+  - **Return-to-title behavior**: The Arena flow uses only the startup sites it needs. Returning to title restores only the sites this plugin actually modified; it does not inspect or overwrite changes other mods made to sites this plugin did not modify, and `rehook_on_return=1` does not redirect from this flow to the quest.
 
 ### Session settings and IN-Q
 
 Gathering-session settings, including privacy preferences, are inherited from the selected save. Change and save those settings in the game; do not add session fields to this INI.
 
-IN-Q keeps its own configuration. No additional IN-Q settings are required in this mod's INI. The public configuration consists of eleven options.
+IN-Q keeps its own configuration. No additional IN-Q settings are required in this mod's INI. The public configuration consists of nine settings: `enabled`, `title_screen_only`, `title_only_hub`, `rehook_on_return`, `save_slot`, `quest_id`, `dx11_fast`, `dx12_fast`, and `arena_equip_select`. Legacy `title_only` is accepted only as a fallback default for `title_screen_only` and is not counted among those nine settings.
 
 ### Troubleshooting
 
 If a change has no effect, restart the game, verify that you edited the installed configuration rather than a downloaded copy, and check that the filename is not `auto_quest_start.ini.txt`.
 
-To temporarily restore normal startup, set `enabled=0`, save, and restart. Do not delete the configuration to disable the mod: the default master-switch value is enabled.
+If the plugin stops at the title screen because configuration is missing or invalid, it has safely fallen back to `title_screen_only=1` for manual save selection; the reason is written to `auto_quest_start.log` next to the DLL.
+
+To temporarily restore normal startup, set `enabled=0`, save, and restart. Do not delete the configuration to disable the mod: a missing INI keeps the plugin enabled but safely falls back to `title_screen_only=1` for manual save selection and logs the reason.

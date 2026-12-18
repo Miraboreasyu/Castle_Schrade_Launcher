@@ -1,5 +1,6 @@
 
 #include "../src/auto_quest_start.cpp"
+#include "../src/quest_catalog.h"
 #include <cassert>
 #include <vector>
 void WriteIni(const char* content){FILE* f=nullptr;assert(!fopen_s(&f,(DllDir()+"\\auto_quest_start.ini").c_str(),"wb"));fputs(content,f);fclose(f);}
@@ -15,7 +16,8 @@ void CheckSites(bool redirect,bool dlcPatched){
  assert(!memcmp((void*)(g_exeBase+kDlcInitCall),dlcPatched?kDlcInitPatched:kDlcInitExpected,5));
 }
 void FullReset(bool rehook){
- NativeSites();g_cfg={};g_cfg.quest_id=12345;g_cfg.rehook_on_return=rehook;
+ NativeSites();g_appliedStartupPatchMask=0;g_appliedQuestId=0;
+ g_cfg={};g_cfg.quest_id=12345;g_cfg.rehook_on_return=rehook;
  g_titleContinued=false;g_startupLogoDone=true;g_returnTitlePolicyApplied=false;g_returnTitleRestoreWarning=false;
  g_guiTitlePlayHookChecked=false;
  assert(PatchAll(g_cfg,(HMODULE)g_exeBase));CheckSites(true,true);
@@ -706,7 +708,95 @@ void CheckDx12VtableCreateCommittedHook() {
  puts("PASS: DX12 CreateCommittedResource vtable dispatch, caller filtering, VRAM stat balance, and idle heap release.");
 }
 
+void CheckOverlayIniWriteback() {
+ const std::string iniPath = DllDir() + "\\auto_quest_start.ini";
+ const std::string tmpPath = iniPath + ".tmp";
+
+ // 1) Comment-preserving in-place update + deduplication + missing key append + LoadConfig roundtrip.
+ WriteIni(
+  "; 顶部用户注释\r\n"
+  "[auto_quest_start]\r\n"
+  "; 保留这条中文注释\r\n"
+  "enabled=1\r\n"
+  "title_screen_only=0\r\n"
+  "title_only_hub=1\r\n"
+  "save_slot=0\r\n"
+  "quest_id=66845\r\n"
+  "quest_id=3001\r\n"
+  "\r\n"
+  "[other_mod]\r\n"
+  "keep_me=42\r\n"
+ );
+ overlay::IniSettings ed{};
+ assert(overlay::LoadIniForEditor(iniPath, ed));
+ assert(ed.enabled && !ed.title_screen_only && ed.title_only_hub && ed.save_slot == 0 && ed.quest_id == 66845);
+
+ ed.title_only_hub = false;
+ ed.rehook_on_return = false;
+ ed.save_slot = 2;
+ ed.quest_id = 3071;
+ ed.dx11_fast = false;
+ ed.dx12_fast = true;
+ ed.arena_equip_select = 1; // always
+
+ g_cfg = {};
+ g_cfg.quest_id = 66845;
+ std::string err;
+ assert(overlay::SaveIniPreservingComments(iniPath, ed, &err));
+ assert(GetFileAttributesA(tmpPath.c_str()) == INVALID_FILE_ATTRIBUTES);
+ // Auto writeback must NOT hot-mutate active runtime g_cfg.
+ assert(g_cfg.quest_id == 66845);
+
+ FILE* f = nullptr;
+ assert(fopen_s(&f, iniPath.c_str(), "rb") == 0 && f);
+ fseek(f, 0, SEEK_END);
+ const long n = ftell(f);
+ fseek(f, 0, SEEK_SET);
+ std::string text(static_cast<size_t>(n), '\0');
+ fread(&text[0], 1, static_cast<size_t>(n), f);
+ fclose(f);
+ assert(text.find("; 顶部用户注释") != std::string::npos);
+ assert(text.find("; 保留这条中文注释") != std::string::npos);
+ assert(text.find("[other_mod]") != std::string::npos);
+ assert(text.find("keep_me=42") != std::string::npos);
+ assert(text.find("quest_id=3071") != std::string::npos);
+ assert(text.find("quest_id=66845") == std::string::npos);
+ assert(text.find("quest_id=3001") == std::string::npos);
+
+ const Config reloaded = LoadConfig();
+ assert(reloaded.enabled && !reloaded.fallback_triggered);
+ assert(!reloaded.title_screen_only && !reloaded.title_only_hub && !reloaded.rehook_on_return);
+ assert(reloaded.save_slot == 2 && reloaded.quest_id == 3071);
+ assert(!reloaded.dx11_fast && reloaded.dx12_fast);
+ assert(reloaded.arena.mode == arena::SelectMode::Always && reloaded.use_arena_flow);
+
+ // 2) Missing INI auto-creation roundtrip.
+ DeleteFileA(iniPath.c_str());
+ overlay::IniSettings fresh{};
+ fresh.enabled = true;
+ fresh.title_screen_only = false;
+ fresh.title_only_hub = true;
+ fresh.save_slot = 1;
+ fresh.quest_id = 63073;
+ fresh.arena_equip_select = 2; // never
+ assert(overlay::SaveIniPreservingComments(iniPath, fresh, &err));
+ const Config created = LoadConfig();
+ assert(created.enabled && !created.fallback_triggered && !created.title_screen_only && created.title_only_hub);
+ assert(created.save_slot == 1 && created.quest_id == 63073 && created.arena.mode == arena::SelectMode::Never);
+ // 3) Embedded 512-quest human-readable catalog sanity checks.
+ assert(overlay::kQuestCatalogCount == 512);
+ const auto* fatalis = overlay::FindQuestCatalogEntry(66845);
+ const auto* arena02 = overlay::FindQuestCatalogEntry(3001);
+ const auto* chal01 = overlay::FindQuestCatalogEntry(63073);
+ assert(fatalis && fatalis->category == 0 && std::strstr(fatalis->zhName, "黑龙") != nullptr);
+ assert(arena02 && arena02->category == 1 && std::strstr(arena02->zhName, "斗技大会02") != nullptr);
+ assert(chal01 && chal01->category == 2);
+ assert(overlay::FindQuestCatalogEntry(999999) == nullptr);
+ puts("PASS: mhw_overlay INI comment-preserving atomic writeback, deduplication, non-hot-reload roundtrip, and 512-quest catalog.");
+}
+
 int main(){
+ CheckOverlayIniWriteback();
  CheckHookedGuiTitlePlayNotify();
  CheckDx12VtableCreateCommittedHook();
  CheckFontScope();
@@ -714,32 +804,66 @@ int main(){
  CheckSaveFastAndContentSkip();
  CheckPlayableOverlapAndDx11Helpers();
  CheckResidentSlices();
- // Missing new keys retain the previous complete-auto behavior (and dx11_fast/dx12_fast default to true).
+ // Missing INI or missing section MUST safely fall back to manual save selection (title_screen_only=1).
+ DeleteFileA((DllDir()+"\\auto_quest_start.ini").c_str());
+ auto cfg=LoadConfig();
+ assert(cfg.enabled&&cfg.title_screen_only&&!cfg.title_only_hub&&!cfg.rehook_on_return&&!cfg.use_arena_flow);
+ WriteIni("; empty file without section\nenabled=1\nsave_slot=0\n");
+ cfg=LoadConfig();
+ assert(cfg.enabled&&cfg.title_screen_only&&!cfg.title_only_hub&&!cfg.rehook_on_return&&!cfg.use_arena_flow);
+ // Invalid save_slot or quest_id MUST NOT silently choose slot 0 or Fatalis (66845).
+ for (const char* badSlot : {"abc", "", "1abc", "9", "-1"}) {
+  char ini[256];
+  sprintf_s(ini, "[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=1\nsave_slot=%s\n", badSlot);
+  WriteIni(ini);
+  cfg=LoadConfig();
+  assert(cfg.enabled&&cfg.title_screen_only&&!cfg.title_only_hub&&!cfg.rehook_on_return&&!cfg.use_arena_flow);
+ }
+ for (const char* badQuest : {"abc", "", "12x", "0", "99999"}) {
+  char ini[256];
+  sprintf_s(ini, "[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nsave_slot=1\nquest_id=%s\n", badQuest);
+  WriteIni(ini);
+  cfg=LoadConfig();
+  assert(cfg.enabled&&cfg.title_screen_only&&!cfg.title_only_hub&&!cfg.rehook_on_return&&!cfg.use_arena_flow);
+ }
+ // Invalid quest_id is ignored when title_only_hub=1 (hub mode never jumps to a quest).
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=1\nsave_slot=2\nquest_id=abc\n");
+ cfg=LoadConfig();
+ assert(cfg.enabled&&!cfg.title_screen_only&&cfg.title_only_hub&&cfg.save_slot==2&&!cfg.use_arena_flow);
+ // Invalid enabled value disables plugin safely.
+ WriteIni("[auto_quest_start]\nenabled=abc\n");
+ assert(!LoadConfig().enabled);
+ puts("PASS: missing INI and invalid save_slot/quest_id/enabled safely fall back to manual save selection or disable.");
+
+ // Missing new keys in a valid legacy INI retain the previous complete-auto behavior (and dx11_fast/dx12_fast default to true).
  WriteIni("[auto_quest_start]\nenabled=1\nsave_slot=1\nquest_id=12345\n");
- auto cfg=LoadConfig();assert(cfg.enabled&&!cfg.title_screen_only&&cfg.rehook_on_return&&cfg.save_slot==1&&cfg.quest_id==12345&&cfg.dx11_fast&&cfg.dx12_fast);
+ cfg=LoadConfig();assert(cfg.enabled&&!cfg.title_screen_only&&cfg.rehook_on_return&&cfg.save_slot==1&&cfg.quest_id==12345&&cfg.dx11_fast&&cfg.dx12_fast);
  for(int only=0;only<2;++only)for(int rehook=0;rehook<2;++rehook)for(int d11=0;d11<2;++d11)for(int d12=0;d12<2;++d12){
   char ini[320];sprintf_s(ini,"\xEF\xBB\xBF[auto_quest_start]\nenabled=1\ntitle_screen_only=%d\nrehook_on_return=%d\nsave_slot=0\nquest_id=66845\ndx11_fast=%d\ndx12_fast=%d\n",only,rehook,d11,d12);
   WriteIni(ini);cfg=LoadConfig();assert(cfg.title_screen_only==(only!=0)&&cfg.rehook_on_return==(rehook!=0)&&cfg.dx11_fast==(d11!=0)&&cfg.dx12_fast==(d12!=0));
  }
  WriteIni("[auto_quest_start]\nenabled=0\ntitle_screen_only=1\n");assert(!LoadConfig().enabled);
  // Arena mode precedence: title_only_hub=1 and title_screen_only=1 MUST suppress Arena flow
- // even for Arena quest IDs, arena_equip_select=always, or non-empty arena_equip_file.
- WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=1\nquest_id=3001\narena_equip_select=always\narena_equip_file=custom.ini\n");
+ // even for Arena quest IDs or arena_equip_select=always.
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=1\nquest_id=3001\narena_equip_select=always\n");
  cfg = LoadConfig();
- assert(cfg.title_only_hub && !cfg.use_arena_flow && cfg.arena.mode == arena::SelectMode::Always && cfg.arena.equip_file == "custom.ini");
- WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=1\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=always\narena_equip_file=custom.ini\n");
+ assert(cfg.title_only_hub && !cfg.use_arena_flow && cfg.arena.mode == arena::SelectMode::Always);
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=1\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=always\n");
  cfg = LoadConfig();
  assert(cfg.title_screen_only && !cfg.use_arena_flow);
  WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=auto\n");
  cfg = LoadConfig();
  assert(!cfg.title_screen_only && !cfg.title_only_hub && cfg.use_arena_flow);
- WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=never\narena_equip_file=custom.ini\n");
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=3001\narena_equip_select=never\n");
  cfg = LoadConfig();
  assert(!cfg.use_arena_flow);
- WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=66845\narena_equip_select=auto\narena_equip_file=custom.ini\n");
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=66845\narena_equip_select=always\n");
  cfg = LoadConfig();
  assert(cfg.use_arena_flow);
- puts("PASS: Arena mode precedence (title_screen_only > title_only_hub > Arena/Quest flow).");
+ WriteIni("[auto_quest_start]\nenabled=1\ntitle_screen_only=0\ntitle_only_hub=0\nquest_id=66845\narena_equip_select=auto\n");
+ cfg = LoadConfig();
+ assert(!cfg.use_arena_flow);
+ puts("PASS: Arena mode precedence (title_screen_only > title_only_hub > native Arena/Quest flow).");
 
  auto image=(unsigned char*)VirtualAlloc(nullptr,0x51C5000,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);assert(image);g_exeBase=(uintptr_t)image;
  unsigned char title[0x400]{},logo[0x200]{};std::vector<unsigned char> user(0x22000),saves(kSaveSlotSize*3);
@@ -756,12 +880,39 @@ int main(){
  FullReset(false);g_titleContinued=true;*(unsigned char*)(g_exeBase+kOnePhaseJump)=0xCC;
  unsigned char before[0x1A0];memcpy(before,(void*)(g_exeBase+0x25FD80),sizeof(before));
  ApplyReturnTitlePolicy();assert(!g_returnTitlePolicyApplied&&!memcmp(before,(void*)(g_exeBase+0x25FD80),sizeof(before)));
- // Arena quest mode patches ONLY kDlcInitCall (never kOnePhaseJump / kQuestId1/2)
- // and restores kDlcInitCall cleanly on return to title.
- NativeSites();g_cfg={};g_cfg.quest_id=3001;g_cfg.use_arena_flow=true;g_cfg.rehook_on_return=true;
- g_titleContinued=false;g_startupLogoDone=true;g_returnTitlePolicyApplied=false;g_returnTitleRestoreWarning=false;
- assert(PatchAll(g_cfg,(HMODULE)g_exeBase));CheckSites(false,true);
- g_titleContinued=true;ApplyReturnTitlePolicy();CheckSites(false,false);assert(g_returnTitlePolicyApplied);
+ // Partial startup patch failure MUST leave all sites completely untouched (preflight all-or-nothing).
+ NativeSites();g_appliedStartupPatchMask=0;g_appliedQuestId=0;
+ g_cfg={};g_cfg.quest_id=12345;
+ *(unsigned char*)(g_exeBase+kQuestId2)=0xCC;
+ assert(!PatchAll(g_cfg,(HMODULE)g_exeBase));
+ assert(g_appliedStartupPatchMask==0);
+ assert(!memcmp((void*)(g_exeBase+kDlcInitCall),kDlcInitExpected,5));
+ assert(!memcmp((void*)(g_exeBase+kOnePhaseJump),kOnePhaseExpected,2));
+ assert(!memcmp((void*)(g_exeBase+kQuestId1),kQuestIdExpected,4));
+ assert(*(unsigned char*)(g_exeBase+kQuestId2)==0xCC);
+ // Hub mode and Arena quest mode patch ONLY kDlcInitCall (never kOnePhaseJump / kQuestId1/2).
+ // On return to title, another mod's edits to untouched quest sites MUST NOT block kDlcInitCall restoration,
+ // and MUST NOT be overwritten!
+ for (bool arenaMode : {false, true}) {
+  NativeSites();g_appliedStartupPatchMask=0;g_appliedQuestId=0;
+  g_cfg={};g_cfg.quest_id=3001;g_cfg.title_only_hub=!arenaMode;g_cfg.use_arena_flow=arenaMode;g_cfg.rehook_on_return=false;
+  g_titleContinued=false;g_startupLogoDone=true;g_returnTitlePolicyApplied=false;g_returnTitleRestoreWarning=false;
+  assert(PatchAll(g_cfg,(HMODULE)g_exeBase));
+  assert(g_appliedStartupPatchMask==1u);
+  CheckSites(false,true);
+  // Simulate another mod modifying the untouched quest redirect sites.
+  const unsigned char otherJump[2]={0xEB,0x22};
+  const uint32_t otherQid=0xDEADBEEFu;
+  memcpy((void*)(g_exeBase+kOnePhaseJump),otherJump,2);
+  Wr32(g_exeBase+kQuestId1,otherQid);
+  Wr32(g_exeBase+kQuestId2,otherQid);
+  g_titleContinued=true;ApplyReturnTitlePolicy();
+  assert(g_returnTitlePolicyApplied && g_appliedStartupPatchMask==0u);
+  assert(!memcmp((void*)(g_exeBase+kDlcInitCall),kDlcInitExpected,5));
+  assert(!memcmp((void*)(g_exeBase+kOnePhaseJump),otherJump,2));
+  assert(Rd32(g_exeBase+kQuestId1)==otherQid && Rd32(g_exeBase+kQuestId2)==otherQid);
+ }
+ puts("PASS: atomic startup patch preflight and return-title restore scoped strictly to patched sites (coexists with other mods).");
 
  // Title-only ignores quest and DLC patches, and dominates rehook_on_return.
  NativeSites();g_cfg={};g_cfg.title_screen_only=true;g_cfg.rehook_on_return=true;g_titleContinued=false;g_startupLogoDone=false;
@@ -778,8 +929,10 @@ int main(){
  assert(Rd32(u+0xEC)==2&&user[0x524+8]==0xAA&&!g_dlcEnumerated&&!g_titleContinued);
  Wr32(t+0xB4,2);OnTitleStage(&c);assert(c.rax==4&&Rd32(t+0x74)==4&&Rd32(u+0xEC)==2);
  CheckSites(false,false);assert(g_startupProfileFlushed);
- // Install the actual title-only hook set in a private fake module. Optional
- // scene/credits CALL sites and quest/DLC instructions must remain unmodified.
+ // Verify TryStartupAttachOnce preflight + rollback when a later required hook site is modified
+ // (must leave startup patch sites and earlier hook sites completely untouched).
+ NativeSites();g_appliedStartupPatchMask=0;g_appliedQuestId=0;
+ g_cfg={};g_cfg.title_screen_only=false;g_cfg.title_only_hub=false;g_cfg.use_arena_flow=true;g_cfg.quest_id=3001;
  auto dos=(IMAGE_DOS_HEADER*)image;dos->e_lfanew=0x80;
  auto nt=(IMAGE_NT_HEADERS64*)(image+0x80);nt->OptionalHeader.SizeOfImage=0x51C5000;
  const unsigned char logoPrepare[]={0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20};
@@ -790,43 +943,61 @@ int main(){
  memcpy(image+kTitleSceneRequest,kTitleSceneRequestExpected,5);
  const unsigned char submit[]={0xE8,0x3D,0x2F,0x92,0x01},create[]={0xE8,0xFD,0x12,0x82,0};
  memcpy(image+0x25DD2E,submit,5);memcpy(image+0x25D67E,create,5);
+ const unsigned char arenaAreaTrans[]   = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20};
+ const unsigned char arenaAreaUpd[]     = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x30};
+ const unsigned char arenaConfirm[]     = {0x40,0x56,0x48,0x83,0xEC,0x30};
+ const unsigned char arenaFinish[]      = {0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00};
+ const unsigned char arenaClose[]       = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10};
+ memcpy(image + 0x1AC0FC0, arenaAreaTrans, sizeof(arenaAreaTrans));
+ memcpy(image + 0x255E00,  arenaAreaUpd,   sizeof(arenaAreaUpd));
+ memcpy(image + 0x1033180, arenaConfirm,   sizeof(arenaConfirm));
+ memcpy(image + 0x1035360, arenaFinish,    sizeof(arenaFinish));
+ // Deliberately corrupt the last required Arena hook site so attach fails halfway.
+ image[0x10332D0] = 0xCC;
+ assert(!TryStartupAttachOnce((HMODULE)image));
+ assert(g_appliedStartupPatchMask == 0u && !g_titleHookInstalled && !g_logoHookInstalled &&
+        !g_logoExecuteHookInstalled && !g_profileHooksInstalled[0] && !g_profileHooksInstalled[1] &&
+        !arena::AreHooksInstalled());
+ CheckSites(false, false);
+ assert(!memcmp(image+0x24C4E0,logoPrepare,sizeof(logoPrepare)));
+ assert(!memcmp(image+kLogoExecute,kLogoExecuteExpected,sizeof(kLogoExecuteExpected)));
+ assert(!memcmp(image+kTitleStage,kStageExpected,sizeof(kStageExpected)));
+ assert(!memcmp(image+0x1AC0FC0,arenaAreaTrans,sizeof(arenaAreaTrans)));
+ // Also test full rollback after a successful attach (timeout/abort path).
+ memcpy(image + 0x10332D0, arenaClose, sizeof(arenaClose));
+ g_cfg.title_screen_only = true;
+ assert(TryStartupAttachOnce((HMODULE)image));
+ assert(g_titleHookInstalled && g_logoHookInstalled && g_logoExecuteHookInstalled);
+ RollbackAllStartupChanges((HMODULE)image);
+ assert(!g_titleHookInstalled && !g_logoHookInstalled && !g_logoExecuteHookInstalled &&
+        !g_profileHooksInstalled[0] && !g_profileHooksInstalled[1] && g_appliedStartupPatchMask == 0u);
+ assert(!memcmp(image+0x24C4E0,logoPrepare,sizeof(logoPrepare)));
+ assert(!memcmp(image+0x25DA80,titlePrepare,sizeof(titlePrepare)));
+ assert(!memcmp(image+kLogoExecute,kLogoExecuteExpected,sizeof(kLogoExecuteExpected)));
+ assert(!memcmp(image+kLogoStart,kLogoStartExpected,sizeof(kLogoStartExpected)));
+ assert(!memcmp(image+kTitleStage,kStageExpected,sizeof(kStageExpected)));
+ puts("PASS: partial startup failure leaves zero residue and RollbackAllStartupChanges cleanly restores vanilla bytes.");
+
+ // Install the actual title-only hook set in a private fake module. Optional
+ // scene/credits CALL sites and quest/DLC instructions must remain unmodified.
+ g_cfg={};g_cfg.title_screen_only=true;
  assert(InstallHookOnce((HMODULE)image));
  assert(g_titleHookInstalled&&g_logoHookInstalled&&g_logoExecuteHookInstalled);
  assert(!g_sceneRequestHookInstalled&&!g_sceneRequestHookTried&&!g_creditsGatesTried&&!g_trimCreditsPrefetch);
  assert(!memcmp(image+kTitleSceneRequest,kTitleSceneRequestExpected,5)&&!memcmp(image+0x25DD2E,submit,5)&&!memcmp(image+0x25D67E,create,5));
  CheckSites(false,false);
 
- // Now populate all remaining optional + Arena hook sites and verify ALL 43 hooks
- // (30 v1.3.2 startup + 13 Arena) install cleanly inside the 0x4000-byte hook arena!
+ // Now populate all remaining optional + native Arena flow hook sites and verify ALL 35 hooks
+ // (30 startup + 5 native Arena flow) install cleanly inside the 0x4000-byte hook arena!
  g_cfg.title_screen_only = false;
  g_cfg.title_only_hub = false;
  g_cfg.use_arena_flow = true;
- const unsigned char arenaAreaTrans[]   = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20};
- const unsigned char arenaAreaUpd[]     = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x30};
- const unsigned char arenaConfirm[]     = {0x40,0x56,0x48,0x83,0xEC,0x30};
- const unsigned char arenaFinish[]      = {0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00};
- const unsigned char arenaClose[]       = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10};
- const unsigned char arenaGetEq[]       = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10};
- const unsigned char arenaUpdate[]      = {0x48,0x8B,0xC4,0x55,0x53,0x57,0x48,0x8D,0x68,0xA1};
- const unsigned char arenaSendEq[]      = {0x40,0x53,0x48,0x83,0xEC,0x70,0x48,0x8D,0x4C,0x24,0x20};
- const unsigned char arenaSpawnPrev[]   = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10};
- const unsigned char arenaApplyDone[]   = {0x48,0x8B,0xCB,0x48,0x83,0xC4,0x50};
- const unsigned char arenaRestoreDone[] = {0x48,0x8B,0xCB,0x48,0x81,0xC4,0xC0,0x02,0x00,0x00};
- const unsigned char arenaHoverDone[]   = {0x48,0x8B,0x5C,0x24,0x30};
- const unsigned char arenaWpExtras[]    = {0x41,0xC6,0x86,0xA0,0x91,0x26,0x00,0x01};
+ g_cfg.quest_id = 3001;
  memcpy(image + 0x1AC0FC0, arenaAreaTrans, sizeof(arenaAreaTrans));
  memcpy(image + 0x255E00,  arenaAreaUpd,   sizeof(arenaAreaUpd));
  memcpy(image + 0x1033180, arenaConfirm,   sizeof(arenaConfirm));
  memcpy(image + 0x1035360, arenaFinish,    sizeof(arenaFinish));
  memcpy(image + 0x10332D0, arenaClose,     sizeof(arenaClose));
- memcpy(image + 0x1035200, arenaGetEq,     sizeof(arenaGetEq));
- memcpy(image + 0x1036EE0, arenaUpdate,    sizeof(arenaUpdate));
- memcpy(image + 0x1B64980, arenaSendEq,    sizeof(arenaSendEq));
- memcpy(image + 0x1B467A0, arenaSpawnPrev, sizeof(arenaSpawnPrev));
- memcpy(image + 0x1351364, arenaApplyDone, sizeof(arenaApplyDone));
- memcpy(image + 0x135028F, arenaRestoreDone, sizeof(arenaRestoreDone));
- memcpy(image + 0x1036EC9, arenaHoverDone, sizeof(arenaHoverDone));
- memcpy(image + 0x13676CA, arenaWpExtras,  sizeof(arenaWpExtras));
  const unsigned char fontRefresh[] = {0xE8,0xC3,0xF1,0xB1,0x00};
  const unsigned char fontWarm[]    = {0xE8,0x29,0xE7,0xC1,0x00};
  const unsigned char fontWarmDf[]  = {0xE8,0x95,0x06,0xA0,0x00};
@@ -906,6 +1077,7 @@ int main(){
  assert(!memcmp(image + kDlssSbGateRva, dlssSbGateOrig.data(), kDlssSbGateLen));
  assert(g_postEntryHooksInstalled[0] && g_postEntryHooksInstalled[1] &&
         g_postEntryHooksInstalled[2] && g_postEntryHooksInstalled[3]);
+ assert(arena::AreHooksInstalled());
 
  // Unit-test DX12 placed-heap free-list coalescing & handle packing.
  {
@@ -954,5 +1126,5 @@ int main(){
  VirtualFree(image,0,MEM_RELEASE);
  puts("PASS: actual INI parsing/defaults, first entry retained, both return policies, soft re-entry, unknown-edit refusal.");
  puts("PASS: title-only timers without resource/selection/quest changes; real optional hooks absent; disabled behavior and mode precedence.");
- puts("PASS: all 43 startup + post-entry + DX11 lazy + DX12 placed-heap + Arena hooks fit cleanly within the 0x4000-byte hook arena.");
+ puts("PASS: all 35 startup + post-entry + DX11 lazy + DX12 placed-heap + native Arena flow hooks fit cleanly within the 0x4000-byte hook arena.");
 }

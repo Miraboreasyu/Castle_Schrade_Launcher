@@ -7,6 +7,8 @@
 #include <share.h>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +19,7 @@
 #include <vector>
 #include "arena_equip.h"
 #include "hook.h"
+#include "overlay_panel.h"
 
 namespace {
 
@@ -78,6 +81,8 @@ struct Config {
     bool dx12_fast = true;
     arena::ArenaConfig arena;
     bool use_arena_flow = false;
+    bool fallback_triggered = false;
+    std::string fallback_reason;
 };
 Config g_cfg;
 uintptr_t g_exeBase = 0;
@@ -91,6 +96,8 @@ uint64_t g_titleFirstSeen = 0;
 bool g_returnTitlePolicyApplied = false;
 bool g_returnTitleRestoreWarning = false;
 bool g_guiTitlePlayHookChecked = false;
+uint32_t g_appliedStartupPatchMask = 0;
+uint32_t g_appliedQuestId = 0;
 
 void LogLine(const char* fmt, ...) {
     char path[MAX_PATH]{};
@@ -150,9 +157,17 @@ std::string Trim(std::string s) {
     return s.substr(a, b - a + 1);
 }
 
-int IniGet(const std::string& path, const char* section, const char* key, int def) {
+struct IniSectionData {
+    bool fileOpened = false;
+    bool sectionFound = false;
+    std::unordered_map<std::string, std::string> values;
+};
+
+IniSectionData ReadIniSection(const std::string& path, const char* section) {
+    IniSectionData out;
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return def;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return out;
+    out.fileOpened = true;
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -178,98 +193,206 @@ int IniGet(const std::string& path, const char* section, const char* key, int de
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
         if (line[0] == '[') {
             in_section = (line == want_section);
+            if (in_section) out.sectionFound = true;
             continue;
         }
         if (!in_section) continue;
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        if (Trim(line.substr(0, eq)) != key) continue;
-        return atoi(line.c_str() + eq + 1);
+        const std::string k = Trim(line.substr(0, eq));
+        if (k.empty() || out.values.find(k) != out.values.end()) continue;
+        out.values.emplace(k, Trim(line.substr(eq + 1)));
     }
-    return def;
+    return out;
 }
 
-std::string IniGetStr(const std::string& path, const char* section, const char* key, const char* def) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return def ? def : "";
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::string data;
-    if (n > 0) {
-        data.resize(static_cast<size_t>(n));
-        fread(&data[0], 1, static_cast<size_t>(n), f);
-    }
-    fclose(f);
-    size_t pos = 0;
-    if (data.size() >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
-        static_cast<unsigned char>(data[1]) == 0xBB &&
-        static_cast<unsigned char>(data[2]) == 0xBF) {
-        pos = 3;
-    }
-    bool in_section = false;
-    const std::string want_section = std::string("[") + section + "]";
-    while (pos < data.size()) {
-        size_t e = data.find('\n', pos);
-        if (e == std::string::npos) e = data.size();
-        std::string line = Trim(data.substr(pos, e - pos));
-        pos = e + 1;
-        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
-        if (line[0] == '[') {
-            in_section = (line == want_section);
-            continue;
-        }
-        if (!in_section) continue;
-        size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        if (Trim(line.substr(0, eq)) != key) continue;
-        return Trim(line.substr(eq + 1));
-    }
-    return def ? def : "";
+bool ParseStrictInt(const std::string& raw, int& out) {
+    const std::string s = Trim(raw);
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long val = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || end != s.c_str() + s.size()) return false;
+    if (val < INT_MIN || val > INT_MAX) return false;
+    out = static_cast<int>(val);
+    return true;
 }
 
-arena::SelectMode ParseArenaMode(const std::string& raw) {
-    std::string s = raw;
+enum class IniIntStatus { Missing, Invalid, Ok };
+
+IniIntStatus IniGetStrictInt(const IniSectionData& ini, const char* key, int def,
+                             int& out, std::string* rawOut = nullptr) {
+    const auto it = ini.values.find(key);
+    if (it == ini.values.end()) {
+        out = def;
+        return IniIntStatus::Missing;
+    }
+    if (rawOut) *rawOut = it->second;
+    int parsed = 0;
+    if (!ParseStrictInt(it->second, parsed)) {
+        out = def;
+        return IniIntStatus::Invalid;
+    }
+    out = parsed;
+    return IniIntStatus::Ok;
+}
+
+std::string IniGetSectionStr(const IniSectionData& ini, const char* key, const char* def,
+                             bool* present = nullptr) {
+    const auto it = ini.values.find(key);
+    if (it == ini.values.end()) {
+        if (present) *present = false;
+        return def ? def : "";
+    }
+    if (present) *present = true;
+    return it->second;
+}
+
+bool ParseArenaModeStrict(const std::string& raw, arena::SelectMode& out) {
+    std::string s = Trim(raw);
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    if (s == "always" || s == "1" || s == "true" || s == "on") return arena::SelectMode::Always;
-    if (s == "never" || s == "0" || s == "false" || s == "off") return arena::SelectMode::Never;
-    return arena::SelectMode::Auto;
+    if (s.empty() || s == "auto") { out = arena::SelectMode::Auto; return true; }
+    if (s == "always" || s == "1" || s == "true" || s == "on") { out = arena::SelectMode::Always; return true; }
+    if (s == "never" || s == "0" || s == "false" || s == "off") { out = arena::SelectMode::Never; return true; }
+    out = arena::SelectMode::Auto;
+    return false;
 }
 
 Config LoadConfig() {
     Config c;
-    const std::string ini = DllDir() + "\\auto_quest_start.ini";
-    c.enabled = IniGet(ini, "auto_quest_start", "enabled", 1) != 0;
+    const std::string iniPath = DllDir() + "\\auto_quest_start.ini";
+    const IniSectionData ini = ReadIniSection(iniPath, "auto_quest_start");
+    if (!ini.fileOpened || !ini.sectionFound) {
+        c.enabled = true;
+        c.title_screen_only = true;
+        c.title_only_hub = false;
+        c.rehook_on_return = false;
+        c.use_arena_flow = false;
+        c.fallback_triggered = true;
+        c.fallback_reason = !ini.fileOpened ? "auto_quest_start.ini 缺失或无法读取"
+                                            : "INI 缺少 [auto_quest_start] 分节";
+        LogLine("config: %s (%s); falling back to title_screen_only=1 (manual save selection)",
+                !ini.fileOpened ? "auto_quest_start.ini missing or unreadable" : "missing [auto_quest_start] section",
+                iniPath.c_str());
+        return c;
+    }
+
+    int enabledVal = 1;
+    std::string raw;
+    const IniIntStatus enabledSt = IniGetStrictInt(ini, "enabled", 1, enabledVal, &raw);
+    if (enabledSt == IniIntStatus::Invalid) {
+        c.enabled = false;
+        c.fallback_triggered = true;
+        c.fallback_reason = "enabled='" + raw + "' 无效，已安全停用";
+        LogLine("config: invalid enabled='%s'; disabling plugin for safety", raw.c_str());
+        return c;
+    }
+    c.enabled = (enabledVal != 0);
     if (!c.enabled) return c;
+
+    bool fallbackToManual = false;
+    auto markFallback = [&](const std::string& reason) {
+        fallbackToManual = true;
+        if (c.fallback_reason.empty()) c.fallback_reason = reason;
+    };
+    auto readModeFlag = [&](const char* key, int def, int& outVal) -> IniIntStatus {
+        std::string r;
+        const IniIntStatus st = IniGetStrictInt(ini, key, def, outVal, &r);
+        if (st == IniIntStatus::Invalid) {
+            markFallback(std::string(key) + "='" + r + "' 无效");
+            LogLine("config: invalid %s='%s'; falling back to title_screen_only=1 (manual save selection)",
+                    key, r.c_str());
+        }
+        return st;
+    };
+
     // Old INIs keep their title-screen-only behavior unless the new key is set.
-    const int legacyTitleOnly = IniGet(ini, "auto_quest_start", "title_only", 0);
-    c.title_screen_only = IniGet(ini, "auto_quest_start", "title_screen_only", legacyTitleOnly) != 0;
-    c.title_only_hub = IniGet(ini, "auto_quest_start", "title_only_hub", 0) != 0;
-    c.rehook_on_return = IniGet(ini, "auto_quest_start", "rehook_on_return", 1) != 0;
-    c.save_slot = IniGet(ini, "auto_quest_start", "save_slot", 0);
-    c.quest_id = IniGet(ini, "auto_quest_start", "quest_id", 66845);
-    c.dx11_fast = IniGet(ini, "auto_quest_start", "dx11_fast", 1) != 0;
-    c.dx12_fast = IniGet(ini, "auto_quest_start", "dx12_fast", 1) != 0;
-    c.arena.mode = ParseArenaMode(IniGetStr(ini, "auto_quest_start", "arena_equip_select", "auto"));
-    c.arena.equip_file = IniGetStr(ini, "auto_quest_start", "arena_equip_file", "");
-    c.arena.dump_sets = IniGet(ini, "auto_quest_start", "arena_dump_sets", 0) != 0;
-    if (c.save_slot < 0 || c.save_slot > 2) {
-        LogLine("config: invalid save_slot=%d; using slot 0", c.save_slot);
-        c.save_slot = 0;
+    int legacyTitleOnly = 0;
+    readModeFlag("title_only", 0, legacyTitleOnly);
+    int titleScreenOnlyVal = legacyTitleOnly;
+    readModeFlag("title_screen_only", legacyTitleOnly, titleScreenOnlyVal);
+    c.title_screen_only = (titleScreenOnlyVal != 0);
+
+    int titleOnlyHubVal = 0;
+    readModeFlag("title_only_hub", 0, titleOnlyHubVal);
+    c.title_only_hub = (titleOnlyHubVal != 0);
+
+    int rehookVal = 1;
+    readModeFlag("rehook_on_return", 1, rehookVal);
+    c.rehook_on_return = (rehookVal != 0);
+
+    std::string rawSlot;
+    int saveSlotVal = 0;
+    const IniIntStatus slotSt = IniGetStrictInt(ini, "save_slot", 0, saveSlotVal, &rawSlot);
+    if (slotSt == IniIntStatus::Invalid || saveSlotVal < 0 || saveSlotVal > 2) {
+        const std::string badVal = (slotSt == IniIntStatus::Invalid) ? rawSlot : std::to_string(saveSlotVal);
+        if (!c.title_screen_only && !fallbackToManual) {
+            markFallback("save_slot='" + badVal + "' 无效 (需为 0/1/2)");
+            LogLine("config: invalid save_slot='%s'; falling back to title_screen_only=1 (manual save selection)",
+                    badVal.c_str());
+        } else {
+            LogLine("config: ignoring invalid save_slot='%s' in manual title mode", badVal.c_str());
+        }
+        c.save_slot = -1;
+    } else {
+        c.save_slot = saveSlotVal;
     }
-    if (c.quest_id < 101 || c.quest_id > 67809) {
-        LogLine("config: invalid quest_id=%d; using 66845", c.quest_id);
-        c.quest_id = 66845;
+
+    std::string rawQuest;
+    int questIdVal = 66845;
+    const IniIntStatus questSt = IniGetStrictInt(ini, "quest_id", 66845, questIdVal, &rawQuest);
+    if (questSt == IniIntStatus::Invalid || questIdVal < 101 || questIdVal > 67809) {
+        const std::string badVal = (questSt == IniIntStatus::Invalid) ? rawQuest : std::to_string(questIdVal);
+        if (!c.title_screen_only && !c.title_only_hub && !fallbackToManual) {
+            markFallback("quest_id='" + badVal + "' 无效 (需为 101..67809)");
+            LogLine("config: invalid quest_id='%s'; falling back to title_screen_only=1 (manual save selection)",
+                    badVal.c_str());
+        } else {
+            LogLine("config: ignoring invalid quest_id='%s' outside auto-quest mode", badVal.c_str());
+        }
+        c.quest_id = 0;
+    } else {
+        c.quest_id = questIdVal;
     }
-    // Precedence: title_screen_only > title_only_hub > automatic quest (including Arena flow).
-    c.use_arena_flow = !c.title_screen_only && !c.title_only_hub &&
-                       arena::ShouldUseArenaFlow(static_cast<uint32_t>(c.quest_id), c.arena);
-    LogLine("config: enabled=1 title_screen_only=%u title_only_hub=%u rehook_on_return=%u save_slot=%d quest_id=%d dx11_fast=%u dx12_fast=%u arena_flow=%u arena_mode=%d arena_dump=%u arena_file='%s'",
+
+    int dx11Val = 1;
+    if (IniGetStrictInt(ini, "dx11_fast", 1, dx11Val, &raw) == IniIntStatus::Invalid) {
+        LogLine("config: invalid dx11_fast='%s'; disabling dx11_fast", raw.c_str());
+        c.dx11_fast = false;
+    } else {
+        c.dx11_fast = (dx11Val != 0);
+    }
+
+    int dx12Val = 1;
+    if (IniGetStrictInt(ini, "dx12_fast", 1, dx12Val, &raw) == IniIntStatus::Invalid) {
+        LogLine("config: invalid dx12_fast='%s'; disabling dx12_fast", raw.c_str());
+        c.dx12_fast = false;
+    } else {
+        c.dx12_fast = (dx12Val != 0);
+    }
+
+    bool arenaModePresent = false;
+    const std::string arenaModeRaw = IniGetSectionStr(ini, "arena_equip_select", "auto", &arenaModePresent);
+    if (!ParseArenaModeStrict(arenaModeRaw, c.arena.mode) && arenaModePresent) {
+        LogLine("config: invalid arena_equip_select='%s'; using auto", arenaModeRaw.c_str());
+    }
+
+    if (fallbackToManual) {
+        c.title_screen_only = true;
+        c.title_only_hub = false;
+        c.rehook_on_return = false;
+        c.use_arena_flow = false;
+        c.fallback_triggered = true;
+    } else {
+        // Precedence: title_screen_only > title_only_hub > automatic quest (including Arena flow).
+        c.use_arena_flow = !c.title_screen_only && !c.title_only_hub &&
+                           arena::ShouldUseArenaFlow(static_cast<uint32_t>(c.quest_id), c.arena);
+    }
+    LogLine("config: enabled=1 title_screen_only=%u title_only_hub=%u rehook_on_return=%u save_slot=%d quest_id=%d dx11_fast=%u dx12_fast=%u arena_flow=%u arena_mode=%d",
             c.title_screen_only ? 1u : 0u, c.title_only_hub ? 1u : 0u,
             c.rehook_on_return ? 1u : 0u, c.save_slot, c.quest_id,
             c.dx11_fast ? 1u : 0u, c.dx12_fast ? 1u : 0u,
-            c.use_arena_flow ? 1u : 0u, static_cast<int>(c.arena.mode),
-            c.arena.dump_sets ? 1u : 0u, c.arena.equip_file.c_str());
+            c.use_arena_flow ? 1u : 0u, static_cast<int>(c.arena.mode));
     return c;
 }
 
@@ -768,82 +891,168 @@ void OnTitleStage(hook::Ctx* c) {
     return;
 }
 
-bool PatchBytes(HMODULE exe, uintptr_t rva, const unsigned char* expected,
-                const unsigned char* patched, size_t len) {
+uint32_t RequiredStartupPatchMask(const Config& cfg) {
+    if (!cfg.enabled || cfg.title_screen_only) return 0u;
+    // Hub mode and Arena equip-select mode use the exact same accelerated
+    // save/session/prefetch startup but enter the Hub natively instead of
+    // redirecting directly to a quest.
+    if (cfg.title_only_hub || cfg.use_arena_flow) return 1u << 0;
+    return 0xFu;
+}
+
+bool WriteStartupPatchSite(HMODULE exe, uintptr_t rva, const unsigned char* bytes, size_t len) {
     auto* p = reinterpret_cast<unsigned char*>(reinterpret_cast<uintptr_t>(exe) + rva);
     if (!Readable(reinterpret_cast<uintptr_t>(p), len)) return false;
-    if (memcmp(p, patched, len) == 0) return true;
-    if (memcmp(p, expected, len) != 0) return false;
     DWORD old = 0;
     if (!VirtualProtect(p, len, PAGE_EXECUTE_READWRITE, &old)) {
         LogLine("VirtualProtect failed at %p (err %lu)", p, GetLastError());
         return false;
     }
-    memcpy(p, patched, len);
-    VirtualProtect(p, len, old, &old);
+    memcpy(p, bytes, len);
+    DWORD ignored = 0;
+    VirtualProtect(p, len, old, &ignored);
     FlushInstructionCache(GetCurrentProcess(), p, len);
-    LogLine("patched %p", p);
     return true;
 }
 
-bool PatchAll(const Config& cfg, HMODULE exe) {
-    if (!cfg.enabled || cfg.title_screen_only) return true;
-    // OnTitleStage performs this initialization with preservation of DLC flags.
-    if (!PatchBytes(exe, kDlcInitCall, kDlcInitExpected, kDlcInitPatched,
-                    sizeof(kDlcInitPatched))) return false;
-    // Hub mode and Arena equip-select mode use the exact same accelerated
-    // save/session/prefetch startup but enter the Hub natively instead of
-    // redirecting directly to a quest.
-    if (cfg.title_only_hub || cfg.use_arena_flow) return true;
-    if (!PatchBytes(exe, kOnePhaseJump, kOnePhaseExpected, kOnePhasePatched,
-                    sizeof(kOnePhasePatched))) return false;
+bool PreflightStartupPatches(const Config& cfg, HMODULE exe) {
+    const uint32_t mask = RequiredStartupPatchMask(cfg);
+    if (mask == 0u) return true;
     unsigned char id[4];
     const uint32_t qid = static_cast<uint32_t>(cfg.quest_id);
     memcpy(id, &qid, sizeof(id));
-    return PatchBytes(exe, kQuestId1, kQuestIdExpected, id, sizeof(id)) &&
-           PatchBytes(exe, kQuestId2, kQuestIdExpected, id, sizeof(id));
+    const uintptr_t rvas[4] = {kDlcInitCall, kOnePhaseJump, kQuestId1, kQuestId2};
+    const unsigned char* expected[4] = {kDlcInitExpected, kOnePhaseExpected, kQuestIdExpected, kQuestIdExpected};
+    const unsigned char* patched[4] = {kDlcInitPatched, kOnePhasePatched, id, id};
+    const size_t lengths[4] = {5, 2, 4, 4};
+
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        const auto* p = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(exe) + rvas[i]);
+        if (!Readable(reinterpret_cast<uintptr_t>(p), lengths[i])) return false;
+        const bool isOriginal = (memcmp(p, expected[i], lengths[i]) == 0);
+        const bool isAlreadyPatched = ((g_appliedStartupPatchMask & (1u << i)) != 0) &&
+                                      (memcmp(p, patched[i], lengths[i]) == 0);
+        if (!isOriginal && !isAlreadyPatched) return false;
+    }
+    return true;
+}
+
+void RollbackStartupPatches(HMODULE exe) {
+    if (!exe || g_appliedStartupPatchMask == 0u) return;
+    unsigned char id[4];
+    memcpy(id, &g_appliedQuestId, sizeof(id));
+    const uintptr_t rvas[4] = {kDlcInitCall, kOnePhaseJump, kQuestId1, kQuestId2};
+    const unsigned char* original[4] = {kDlcInitExpected, kOnePhaseExpected, kQuestIdExpected, kQuestIdExpected};
+    const unsigned char* applied[4] = {kDlcInitPatched, kOnePhasePatched, id, id};
+    const size_t lengths[4] = {5, 2, 4, 4};
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((g_appliedStartupPatchMask & (1u << i)) == 0) continue;
+        const auto* p = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(exe) + rvas[i]);
+        if (Readable(reinterpret_cast<uintptr_t>(p), lengths[i]) &&
+            memcmp(p, applied[i], lengths[i]) == 0) {
+            if (WriteStartupPatchSite(exe, rvas[i], original[i], lengths[i])) {
+                LogLine("rollback: restored startup patch at RVA %llX", static_cast<unsigned long long>(rvas[i]));
+            }
+        }
+    }
+    g_appliedStartupPatchMask = 0u;
+    g_appliedQuestId = 0u;
+}
+
+bool PatchAll(const Config& cfg, HMODULE exe) {
+    const uint32_t mask = RequiredStartupPatchMask(cfg);
+    if (mask == 0u) return true;
+    // Preflight the entire required set before mutating any site.
+    if (!PreflightStartupPatches(cfg, exe)) return false;
+
+    unsigned char id[4];
+    const uint32_t qid = static_cast<uint32_t>(cfg.quest_id);
+    memcpy(id, &qid, sizeof(id));
+    const uintptr_t rvas[4] = {kDlcInitCall, kOnePhaseJump, kQuestId1, kQuestId2};
+    const unsigned char* expected[4] = {kDlcInitExpected, kOnePhaseExpected, kQuestIdExpected, kQuestIdExpected};
+    const unsigned char* patched[4] = {kDlcInitPatched, kOnePhasePatched, id, id};
+    const size_t lengths[4] = {5, 2, 4, 4};
+
+    uint32_t writtenNow = 0u;
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        const auto* p = reinterpret_cast<const unsigned char*>(reinterpret_cast<uintptr_t>(exe) + rvas[i]);
+        if (memcmp(p, patched[i], lengths[i]) == 0) {
+            g_appliedStartupPatchMask |= (1u << i);
+            continue;
+        }
+        if (!WriteStartupPatchSite(exe, rvas[i], patched[i], lengths[i])) {
+            for (unsigned j = 0; j < i; ++j) {
+                if ((writtenNow & (1u << j)) != 0) {
+                    WriteStartupPatchSite(exe, rvas[j], expected[j], lengths[j]);
+                }
+            }
+            return false;
+        }
+        writtenNow |= (1u << i);
+        LogLine("patched %p", p);
+    }
+    g_appliedStartupPatchMask |= writtenNow;
+    if ((mask & 0xCu) != 0) g_appliedQuestId = qid;
+    return true;
 }
 
 void ApplyReturnTitlePolicy() {
     if (!g_cfg.enabled || g_cfg.title_screen_only || !g_titleContinued || g_returnTitlePolicyApplied) return;
     unsigned char id[4];
-    const uint32_t qid = static_cast<uint32_t>(g_cfg.quest_id);
+    const uint32_t qid = g_appliedQuestId ? g_appliedQuestId : static_cast<uint32_t>(g_cfg.quest_id);
     memcpy(id, &qid, sizeof(id));
-    const uintptr_t rvas[] = {kDlcInitCall,kOnePhaseJump,kQuestId1,kQuestId2};
-    const unsigned char* original[] = {kDlcInitExpected,kOnePhaseExpected,kQuestIdExpected,kQuestIdExpected};
-    const unsigned char* applied[] = {kDlcInitPatched,kOnePhasePatched,id,id};
-    const size_t lengths[] = {5,2,4,4};
+    const uintptr_t rvas[4] = {kDlcInitCall, kOnePhaseJump, kQuestId1, kQuestId2};
+    const unsigned char* original[4] = {kDlcInitExpected, kOnePhaseExpected, kQuestIdExpected, kQuestIdExpected};
+    const unsigned char* applied[4] = {kDlcInitPatched, kOnePhasePatched, id, id};
+    const size_t lengths[4] = {5, 2, 4, 4};
+
     const bool redirectQuest = g_cfg.rehook_on_return && !g_cfg.title_only_hub && !g_cfg.use_arena_flow;
-    const unsigned count = redirectQuest ? 1u : 4u;
-    for (unsigned i=0;i<count;++i) {
-        const uintptr_t site=g_exeBase+rvas[i];
-        if (!Readable(site,lengths[i]) ||
-            (memcmp(reinterpret_cast<const void*>(site),applied[i],lengths[i]) &&
-             memcmp(reinterpret_cast<const void*>(site),original[i],lengths[i]))) {
+    // Only inspect and restore startup sites that THIS plugin actually patched.
+    // Unpatched sites (e.g. quest jump/IDs in hub or arena mode) are never touched
+    // and never block restoration if modified by another mod.
+    const uint32_t targetMask = redirectQuest ? (g_appliedStartupPatchMask & 1u) : g_appliedStartupPatchMask;
+    if (targetMask == 0u) {
+        g_returnTitlePolicyApplied = true;
+        return;
+    }
+
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((targetMask & (1u << i)) == 0) continue;
+        const uintptr_t site = g_exeBase + rvas[i];
+        if (!Readable(site, lengths[i]) ||
+            (memcmp(reinterpret_cast<const void*>(site), applied[i], lengths[i]) != 0 &&
+             memcmp(reinterpret_cast<const void*>(site), original[i], lengths[i]) != 0)) {
             if (!g_returnTitleRestoreWarning) {
-                g_returnTitleRestoreWarning=true;
-                LogLine("return-title: restore refused; startup site changed at RVA %llX",static_cast<unsigned long long>(rvas[i]));
+                g_returnTitleRestoreWarning = true;
+                LogLine("return-title: restore refused; startup site changed at RVA %llX",
+                        static_cast<unsigned long long>(rvas[i]));
             }
             return;
         }
     }
-    // All four sites share this page. Preflight the complete set, then restore
+    // All four sites share this page. Preflight the exact modified set, then restore
     // together on the title thread before the player can select a save.
-    const uintptr_t page=g_exeBase+0x25F000;
-    DWORD old=0;
-    if (!VirtualProtect(reinterpret_cast<void*>(page),0x1000,PAGE_EXECUTE_READWRITE,&old)) {
+    const uintptr_t page = g_exeBase + 0x25F000;
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(page), 0x1000, PAGE_EXECUTE_READWRITE, &old)) {
         if (!g_returnTitleRestoreWarning) {
-            g_returnTitleRestoreWarning=true;
+            g_returnTitleRestoreWarning = true;
             LogLine("return-title: could not make startup patch page writable");
         }
         return;
     }
-    for (unsigned i=0;i<count;++i)
-        memcpy(reinterpret_cast<void*>(g_exeBase+rvas[i]),original[i],lengths[i]);
-    DWORD ignored=0;
-    VirtualProtect(reinterpret_cast<void*>(page),0x1000,old,&ignored);
-    FlushInstructionCache(GetCurrentProcess(),reinterpret_cast<void*>(page),0x1000);
-    g_returnTitlePolicyApplied=true;
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((targetMask & (1u << i)) != 0) {
+            memcpy(reinterpret_cast<void*>(g_exeBase + rvas[i]), original[i], lengths[i]);
+        }
+    }
+    DWORD ignored = 0;
+    VirtualProtect(reinterpret_cast<void*>(page), 0x1000, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(page), 0x1000);
+    g_appliedStartupPatchMask &= ~targetMask;
+    g_returnTitlePolicyApplied = true;
     LogLine("return-title: %s; native DLC initialization restored",
             redirectQuest ? "save selection still redirects to configured quest" : "native save-to-hub entry restored");
 }
@@ -877,6 +1086,75 @@ void OnLogoStart(hook::Ctx* c) {
             reinterpret_cast<void*>(gui));
 }
 
+constexpr uintptr_t kProfileSiteRvas[2] = {0x24C4E0, 0x25DA80};
+constexpr unsigned char kProfileSiteBytes[2][10] = {
+    {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20},
+    {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x57, 0x41, 0x57, 0},
+};
+constexpr size_t kProfileSiteLengths[2] = {10, 9};
+
+bool PreflightCoreHooks(uintptr_t base) {
+    if (!g_cfg.enabled) return true;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (g_profileHooksInstalled[i]) continue;
+        const uintptr_t site = base + kProfileSiteRvas[i];
+        if (!Readable(site, kProfileSiteLengths[i]) ||
+            memcmp(reinterpret_cast<const void*>(site), kProfileSiteBytes[i], kProfileSiteLengths[i]) != 0)
+            return false;
+    }
+    if (!g_logoExecuteHookInstalled) {
+        const uintptr_t site = base + kLogoExecute;
+        if (!Readable(site, sizeof(kLogoExecuteExpected)) ||
+            memcmp(reinterpret_cast<const void*>(site), kLogoExecuteExpected, sizeof(kLogoExecuteExpected)) != 0)
+            return false;
+    }
+    if (!g_logoHookInstalled) {
+        const uintptr_t site = base + kLogoStart;
+        if (!Readable(site, sizeof(kLogoStartExpected)) ||
+            memcmp(reinterpret_cast<const void*>(site), kLogoStartExpected, sizeof(kLogoStartExpected)) != 0)
+            return false;
+    }
+    if (!g_titleHookInstalled) {
+        const uintptr_t site = base + kTitleStage;
+        if (!Readable(site, sizeof(kStageExpected)) ||
+            memcmp(reinterpret_cast<const void*>(site), kStageExpected, sizeof(kStageExpected)) != 0)
+            return false;
+    }
+    if (!g_cfg.title_screen_only && g_cfg.use_arena_flow && !arena::PreflightHooks(base)) {
+        return false;
+    }
+    return true;
+}
+
+void RollbackCoreHooks(uintptr_t base) {
+    if (!base) return;
+    arena::RollbackHooks();
+    if (g_titleHookInstalled) {
+        hook::RestorePatchedJump(base + kTitleStage, sizeof(kStageExpected), kStageExpected);
+        g_titleHookInstalled = false;
+    }
+    if (g_logoHookInstalled) {
+        hook::RestorePatchedJump(base + kLogoStart, sizeof(kLogoStartExpected), kLogoStartExpected);
+        g_logoHookInstalled = false;
+    }
+    if (g_logoExecuteHookInstalled) {
+        hook::RestorePatchedJump(base + kLogoExecute, sizeof(kLogoExecuteExpected), kLogoExecuteExpected);
+        g_logoExecuteHookInstalled = false;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        if (g_profileHooksInstalled[i]) {
+            hook::RestorePatchedJump(base + kProfileSiteRvas[i], kProfileSiteLengths[i], kProfileSiteBytes[i]);
+            g_profileHooksInstalled[i] = false;
+        }
+    }
+}
+
+void RollbackAllStartupChanges(HMODULE exe) {
+    if (!exe) return;
+    RollbackCoreHooks(reinterpret_cast<uintptr_t>(exe));
+    RollbackStartupPatches(exe);
+}
+
 bool InstallHookOnce(HMODULE exe) {
     if (!g_cfg.enabled) return true;
     const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
@@ -885,73 +1163,102 @@ bool InstallHookOnce(HMODULE exe) {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     const uintptr_t end = base + nt->OptionalHeader.SizeOfImage;
 
+    // Preflight all required core + arena hook sites before modifying any instruction.
+    if (!PreflightCoreHooks(base)) return false;
+
     if (!hook::InitArena(base, end, 0x4000)) {
         LogLine("hook: could not allocate an executable arena near the module");
         return false;
     }
 
-    // Install independently of the later title hook: the worker must not
-    // report ready and exit before this earlier startup handler is patched.
-    const uintptr_t profileSites[2] = {base + 0x24C4E0, base + 0x25DA80};
-    const unsigned char profileBytes[2][10] = {
-        {0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20},
-        {0x48, 0x89, 0x5C, 0x24, 0x20, 0x55, 0x57, 0x41, 0x57, 0},
-    };
-    const size_t profileLengths[2] = {10, 9};
     const hook::Handler profileHandlers[2] = {&OnLogoPrepare, &OnTitlePrepare};
+    bool installedProfileNow[2] = {false, false};
+    bool installedLogoExecNow = false;
+    bool installedLogoNow = false;
+    bool installedTitleNow = false;
+    auto rollbackNewlyInstalled = [&]() {
+        arena::RollbackHooks();
+        if (installedTitleNow) {
+            hook::RestorePatchedJump(base + kTitleStage, sizeof(kStageExpected), kStageExpected);
+            g_titleHookInstalled = false;
+        }
+        if (installedLogoNow) {
+            hook::RestorePatchedJump(base + kLogoStart, sizeof(kLogoStartExpected), kLogoStartExpected);
+            g_logoHookInstalled = false;
+        }
+        if (installedLogoExecNow) {
+            hook::RestorePatchedJump(base + kLogoExecute, sizeof(kLogoExecuteExpected), kLogoExecuteExpected);
+            g_logoExecuteHookInstalled = false;
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            if (installedProfileNow[i]) {
+                hook::RestorePatchedJump(base + kProfileSiteRvas[i], kProfileSiteLengths[i], kProfileSiteBytes[i]);
+                g_profileHooksInstalled[i] = false;
+            }
+        }
+    };
+
     for (unsigned i = 0; i < 2; ++i) {
         if (g_profileHooksInstalled[i]) continue;
-        if (!Readable(profileSites[i], profileLengths[i]) ||
-            memcmp(reinterpret_cast<const void*>(profileSites[i]), profileBytes[i], profileLengths[i]) != 0)
+        if (!hook::InstallCtxHook(base + kProfileSiteRvas[i], kProfileSiteLengths[i], profileHandlers[i],
+                                  kProfileSiteBytes[i], kProfileSiteLengths[i])) {
+            rollbackNewlyInstalled();
             return false;
-        if (!hook::InstallCtxHook(profileSites[i], profileLengths[i], profileHandlers[i],
-                                  profileBytes[i], profileLengths[i])) return false;
+        }
         g_profileHooksInstalled[i] = true;
+        installedProfileNow[i] = true;
         LogLine("resource-profile: prepare hook %u installed", i);
     }
 
     if (!g_logoExecuteHookInstalled) {
         const uintptr_t site = base + kLogoExecute;
-        if (!Readable(site, sizeof(kLogoExecuteExpected)) ||
-            memcmp(reinterpret_cast<const void*>(site), kLogoExecuteExpected,
-                   sizeof(kLogoExecuteExpected)) != 0) return false;
         if (!hook::InstallCtxHook(site, sizeof(kLogoExecuteExpected), &OnLogoExecute,
-                                  kLogoExecuteExpected, sizeof(kLogoExecuteExpected))) return false;
+                                  kLogoExecuteExpected, sizeof(kLogoExecuteExpected))) {
+            rollbackNewlyInstalled();
+            return false;
+        }
         g_logoExecuteHookInstalled = true;
+        installedLogoExecNow = true;
         LogLine("timer-skip: startup aLogo transition hook installed");
     }
 
     if (!g_logoHookInstalled) {
         const uintptr_t site = base + kLogoStart;
-        if (!Readable(site, sizeof(kLogoStartExpected)) ||
-            memcmp(reinterpret_cast<const void*>(site), kLogoStartExpected,
-                   sizeof(kLogoStartExpected)) != 0) return false;
         if (!hook::InstallCtxHook(site, sizeof(kLogoStartExpected), &OnLogoStart,
                                   kLogoStartExpected, sizeof(kLogoStartExpected))) {
             LogLine("logo-skip: hook installation failed at %p", reinterpret_cast<void*>(site));
+            rollbackNewlyInstalled();
             return false;
         }
         g_logoHookInstalled = true;
+        installedLogoNow = true;
         LogLine("logo-skip: native start-event hook installed at %p", reinterpret_cast<void*>(site));
     }
 
     if (!g_titleHookInstalled) {
         const uintptr_t site = base + kTitleStage;
-        if (!Readable(site, sizeof(kStageExpected))) return false;
-        if (memcmp(reinterpret_cast<const void*>(site), kStageExpected, sizeof(kStageExpected)) != 0) {
-            return false;
-        }
         if (!hook::InstallCtxHook(site, sizeof(kStageExpected), &OnTitleStage,
                                   kStageExpected, sizeof(kStageExpected))) {
             LogLine("hook: title hook InstallCtxHook failed at %p", reinterpret_cast<void*>(site));
+            rollbackNewlyInstalled();
             return false;
         }
         g_titleHookInstalled = true;
+        installedTitleNow = true;
         LogLine("title hook installed at %p", reinterpret_cast<void*>(site));
     }
 
     if (g_cfg.title_screen_only)
         return g_logoExecuteHookInstalled && g_logoHookInstalled && g_titleHookInstalled;
+
+    if (g_cfg.use_arena_flow) {
+        arena::Init(base, static_cast<uint32_t>(g_cfg.quest_id), g_cfg.arena, &LogLine);
+        if (!arena::InstallHooks(base)) {
+            rollbackNewlyInstalled();
+            return false;
+        }
+    }
+
     if (!g_sceneRequestHookTried) {
         g_sceneRequestHookTried = true;
         const uintptr_t site = base + kTitleSceneRequest;
@@ -987,41 +1294,66 @@ bool InstallHookOnce(HMODULE exe) {
     InstallDx11FastHooks();
     InstallDx12FastHooks();
     InstallPostEntryProfileHooks();
-    if (g_cfg.use_arena_flow) {
-        arena::Init(base, DllDir(), static_cast<uint32_t>(g_cfg.quest_id), g_cfg.arena, &LogLine);
-        if (!arena::InstallHooks(base)) {
-            return false;
-        }
-    }
     return g_logoExecuteHookInstalled && g_logoHookInstalled && g_titleHookInstalled;
+}
+
+bool TryStartupAttachOnce(HMODULE exe) {
+    if (!g_cfg.enabled) return true;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    // Preflight both startup patches and required hooks together before modifying any code.
+    if (!PreflightStartupPatches(g_cfg, exe) || !PreflightCoreHooks(base)) {
+        return false;
+    }
+    if (!PatchAll(g_cfg, exe)) {
+        RollbackAllStartupChanges(exe);
+        return false;
+    }
+    if (!InstallHookOnce(exe)) {
+        RollbackAllStartupChanges(exe);
+        return false;
+    }
+    return true;
 }
 
 DWORD WINAPI Worker(LPVOID) {
     g_cfg = LoadConfig();
+    {
+        overlay::RuntimeSummary rs{};
+        rs.enabled = g_cfg.enabled;
+        rs.title_screen_only = g_cfg.title_screen_only;
+        rs.title_only_hub = g_cfg.title_only_hub;
+        rs.use_arena_flow = g_cfg.use_arena_flow;
+        rs.fallback_triggered = g_cfg.fallback_triggered;
+        rs.save_slot = g_cfg.save_slot;
+        rs.quest_id = g_cfg.quest_id;
+        rs.fallback_reason = g_cfg.fallback_reason;
+        overlay::StartAsync(DllDir() + "\\auto_quest_start.ini", rs, &LogLine);
+    }
     if (!g_cfg.enabled) return 0;
     HMODULE exe = GetModuleHandleW(L"MonsterHunterWorld.exe");
     if (!exe) return 0;
     // Wait for the Steam DRM stub to decrypt the expected instruction bytes.
     for (int i = 0; i < 2400; ++i) {
-        const bool patched = PatchAll(g_cfg, exe);
-        const bool hooked = InstallHookOnce(exe);
-        if (patched && hooked) {
+        if (TryStartupAttachOnce(exe)) {
             LogLine("ready");
             return 0;
         }
         Sleep(50);
     }
-    LogLine("timed out; wrong game version or another mod changed the patch sites");
+    RollbackAllStartupChanges(exe);
+    LogLine("timed out; rolled back startup changes (wrong game version or another mod changed the patch sites)");
     return 1;
 }
 
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
         HANDLE thread = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
         if (thread) CloseHandle(thread);
+    } else if (reason == DLL_PROCESS_DETACH && reserved == nullptr) {
+        overlay::Shutdown();
     }
     return TRUE;
 }
